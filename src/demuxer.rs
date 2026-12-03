@@ -68,38 +68,146 @@ use crate::stream_format::{
     parse_waveformatex, parse_waveformatextensible, subformat_codec_hint,
 };
 
-/// Cheap deterministic hasher for `u64` file-offset map keys
-/// (round-415 perf). The keyframe map is built once per `open()` with
-/// one insert per indexed packet chunk and probed once per
-/// `next_packet`; the default DoS-resistant hasher dominated the
-/// build cost in profiles. The keys are chunk offsets the demuxer
-/// computed itself — not attacker-chosen map keys — so hash-flood
-/// resistance buys nothing here. Multiplying by the 64-bit golden
-/// ratio (Fibonacci multiplicative hashing) spreads the regular
-/// stride of consecutive chunk offsets across the table's high bits.
-#[derive(Clone, Copy, Default)]
-struct OffsetHasher(u64);
+/// Per-chunk keyframe flags keyed by the file offset of the chunk
+/// header, for `next_packet`.
+///
+/// A sorted table of `offset << 1 | keyframe` words, not a hash map:
+/// the walk asks for chunks in file order, which is the order the
+/// indexes list them in, so the answer is almost always the entry after
+/// the previous one (a cursor step, no hashing, no cache miss on a
+/// table of hundreds of thousands of entries); a seek re-synchronises
+/// by binary search. Eight bytes per indexed chunk. The offsets are the
+/// file's own claims — a sorted table has no bucket structure for a
+/// crafted index to degrade.
+#[derive(Default)]
+struct KeyframeTable {
+    /// Strictly increasing in `offset`.
+    words: Vec<u64>,
+    /// Where the next lookup is expected to hit.
+    cursor: usize,
+}
 
-impl std::hash::Hasher for OffsetHasher {
-    fn finish(&self) -> u64 {
-        self.0
+impl KeyframeTable {
+    /// Offsets at or past 2^63 cannot be chunk positions and are left out.
+    fn word(offset: u64, keyframe: bool) -> Option<u64> {
+        (offset < 1 << 63).then_some(offset << 1 | u64::from(keyframe))
     }
-    fn write(&mut self, bytes: &[u8]) {
-        // Generic byte path — required by the trait, not used for the
-        // `u64` keys this hasher is scoped to.
-        for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    /// `idx1` entries (`AVIIF_KEYFRAME`) win over `ix##` entries (the
+    /// `dwSize` high bit) for the same chunk; among several `idx1`
+    /// entries naming one offset the last counts, among several `ix##`
+    /// entries the first.
+    fn build(idx_table: &[IdxEntry], std_indexes: &[StdIndex]) -> Self {
+        let mut from_idx1: Vec<u64> = idx_table
+            .iter()
+            .filter_map(|e| Self::word(e.offset, (e.flags & AVIIF_KEYFRAME) != 0))
+            .collect();
+        Self::sort_unique(&mut from_idx1, /* keep_last */ true);
+        let mut from_ix: Vec<u64> =
+            Vec::with_capacity(std_indexes.iter().map(|ix| ix.entries.len()).sum());
+        for ix in std_indexes {
+            for e in &ix.entries {
+                // dwOffset points at chunk DATA; back off 8 to the
+                // header. A degenerate offset inside the first 8 bytes
+                // of the file names no chunk.
+                let data_off = ix.qw_base_offset.saturating_add(e.dw_offset as u64);
+                if data_off < 8 {
+                    continue;
+                }
+                from_ix.extend(Self::word(data_off - 8, e.is_keyframe));
+            }
         }
+        Self::sort_unique(&mut from_ix, /* keep_last */ false);
+        let words = if from_ix.is_empty() {
+            from_idx1
+        } else if from_idx1.is_empty() {
+            from_ix
+        } else {
+            // Merge two sorted runs; `idx1` wins a shared offset.
+            let mut merged = Vec::with_capacity(from_idx1.len() + from_ix.len());
+            let (mut a, mut b) = (0, 0);
+            while a < from_idx1.len() && b < from_ix.len() {
+                let (x, y) = (from_idx1[a], from_ix[b]);
+                match (x >> 1).cmp(&(y >> 1)) {
+                    std::cmp::Ordering::Less => {
+                        merged.push(x);
+                        a += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        merged.push(y);
+                        b += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        merged.push(x);
+                        a += 1;
+                        b += 1;
+                    }
+                }
+            }
+            merged.extend_from_slice(&from_idx1[a..]);
+            merged.extend_from_slice(&from_ix[b..]);
+            merged
+        };
+        Self { words, cursor: 0 }
     }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    /// Sort `words` by offset (a no-op pass for an index already in
+    /// file order) and keep one word per offset: the last or the first
+    /// of each run, in the original order.
+    fn sort_unique(words: &mut Vec<u64>, keep_last: bool) {
+        if words.windows(2).all(|w| w[0] >> 1 < w[1] >> 1) {
+            return;
+        }
+        words.sort_by_key(|&w| w >> 1); // stable
+        let mut kept = 0;
+        for i in 0..words.len() {
+            if kept > 0 && words[kept - 1] >> 1 == words[i] >> 1 {
+                if keep_last {
+                    words[kept - 1] = words[i];
+                }
+            } else {
+                words[kept] = words[i];
+                kept += 1;
+            }
+        }
+        words.truncate(kept);
+    }
+
+    /// The flag recorded for the chunk whose header is at `offset`.
+    fn get(&mut self, offset: u64) -> Option<bool> {
+        let words = &self.words;
+        // The walk skips entries it does not ask about (side-band
+        // chunks, zero-length slots): step over a few before giving up
+        // on the cursor.
+        let mut i = self.cursor;
+        let reach = (i + 8).min(words.len());
+        while i < reach && words[i] >> 1 < offset {
+            i += 1;
+        }
+        if i >= words.len() || words[i] >> 1 != offset {
+            i = words.partition_point(|&w| w >> 1 < offset);
+        }
+        self.cursor = i;
+        let word = *words.get(i)?;
+        (word >> 1 == offset).then(|| {
+            self.cursor = i + 1;
+            word & 1 == 1
+        })
     }
 }
 
-/// `HashMap` keyed by self-computed `u64` file offsets via
-/// [`OffsetHasher`].
-type OffsetKeyMap<V> =
-    std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<OffsetHasher>>;
+/// Index of the `movi` segment `[start, end)` holding file offset
+/// `off`. `segments` is in file order and disjoint (each `LIST movi`
+/// is appended as the top-level walk meets it, and the walk resumes at
+/// the segment's end), so this is a binary search — a file may carry
+/// tens of thousands of tiny segments, and both the index validators
+/// and every seek ask this once per index chunk / landing point.
+fn movi_segment_containing(segments: &[(u64, u64)], off: u64) -> Option<usize> {
+    let i = segments
+        .partition_point(|&(start, _)| start <= off)
+        .checked_sub(1)?;
+    (off < segments[i].1).then_some(i)
+}
 
 /// `bIndexType` of an `AVIMETAINDEX` super-index (`indx` of indexes).
 const AVI_INDEX_OF_INDEXES: u8 = 0x00;
@@ -150,23 +258,23 @@ pub fn open(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Box<
 /// so callers can hold it alongside the [`oxideav_core::Demuxer`] trait
 /// it implements, and validates where [`open`] plays:
 ///
-/// Round-14 candidate 2: also runs the per-audio-stream
-/// `(strh.dwSampleSize, wave_format.format_tag)` invariant check
-/// — VBR codecs (MP3 / AAC / MPEG) require `dwSampleSize == 0`,
-/// CBR codecs (PCM / G.711 / IMA-ADPCM) require `dwSampleSize > 0`.
-/// A mismatch surfaces as [`Error::Validation`]. Use [`open_avi_lenient`]
-/// to skip this check (e.g. when re-muxing a malformed legacy file).
+/// A stream whose `strh.dwSampleSize` is unusual for its `wFormatTag`
+/// (a compressed codec with a nonzero sample size, PCM with zero) still
+/// opens: AVI 1.0 §AVISTREAMHEADER says of audio that `dwSampleSize`
+/// "should be the same as the nBlockAlign member of the WAVEFORMATEX
+/// structure", and block-framed compressed streams are written exactly
+/// that way. [`open_avi_strict`] refuses such a file with
+/// [`Error::InvalidData`]; [`AviDemuxer::audio_sample_size_mismatches`]
+/// reports the same finding without refusing.
 pub fn open_avi(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<AviDemuxer> {
     open_avi_inner(
         input, codecs, /* lenient */ false, /* strict_cross_validate */ false,
     )
 }
 
-/// Open an AVI demuxer skipping the round-14 C2 audio sample-size
-/// VBR/CBR validator. Use this when the caller wants to re-mux or
-/// inspect a malformed legacy file whose `strh.dwSampleSize` doesn't
-/// match the spec for its `wFormatTag`. All other open-time checks
-/// still run — only the VBR/CBR invariant is bypassed.
+/// Same as [`open_avi`]: neither refuses a file over the audio
+/// `(wFormatTag, dwSampleSize)` pairing. Kept for callers written when
+/// [`open_avi`] did.
 pub fn open_avi_lenient(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
@@ -189,9 +297,11 @@ pub fn open_avi_lenient(
 /// "OpenDML ix## is more reliable than idx1" handoff to abort on a
 /// mismatch (e.g. validating a freshly muxed file before shipping
 /// it, or refusing to play a recovered capture whose stale idx1
-/// disagrees with reality). All other open-time checks still run —
-/// the round-14 C2 audio sample-size VBR/CBR validator stays armed
-/// and surfaces its own [`Error::Validation`] on violation.
+/// disagrees with reality). Strict mode also refuses an audio stream whose
+/// `strh.dwSampleSize` is unusual for its `wFormatTag` (a per-frame
+/// compressed codec with a nonzero sample size, PCM-family audio with
+/// zero) — the pairing [`AviDemuxer::audio_sample_size_mismatches`]
+/// reports on a normal open.
 pub fn open_avi_strict(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<AviDemuxer> {
     open_avi_inner(
         input, codecs, /* lenient */ false, /* strict_cross_validate */ true,
@@ -199,11 +309,16 @@ pub fn open_avi_strict(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> 
 }
 
 fn open_avi_inner(
-    mut input: Box<dyn ReadSeek>,
+    input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
     lenient: bool,
     strict_cross_validate: bool,
 ) -> Result<AviDemuxer> {
+    // Every read below goes through a position-tracking 64 KiB block
+    // buffer: the header walk, the `ix##` scan and `next_packet` deal in
+    // 8-byte headers and small bodies, which would otherwise be several
+    // system calls per chunk on a file-backed input.
+    let mut input = Box::new(crate::bufio::BufferedInput::new(input)?);
     // Probe the actual file length so we can clamp over-declared chunk sizes
     // against it. Truncated-head AVI files (capture-card crash dumps,
     // copy-aborted recordings) routinely declare RIFF / LIST sizes that
@@ -659,19 +774,15 @@ fn open_avi_inner(
         ));
     }
 
-    // Round-14 candidate 2: audio `(format_tag, sample_size)` invariant.
-    // Per AVI 1.0 / WAVEFORMATEX: VBR codecs (MPEG / MP3 / AAC) carry
-    // one packet per audio frame so `dwSampleSize` MUST be 0; CBR
-    // codecs (PCM / G.711 a-law / G.711 µ-law / IMA-ADPCM) carry a
-    // fixed bytes-per-sample so `dwSampleSize` MUST be > 0. A mismatch
-    // means the file lies about its own carriage and downstream
-    // `strh.dwLength` derivations (AviMuxer's audio sample-count walk)
-    // will be wrong. Skip when `lenient` (caller opted in via
-    // [`open_avi_lenient`]) so a malformed legacy file can still be
-    // re-muxed / inspected. Other format tags (codecs the spec doesn't
-    // pin one way or the other — e.g. WMA, AC-3, custom registrations)
-    // pass through with no constraint.
-    if !lenient {
+    // Strict mode: refuse an audio stream whose `dwSampleSize` is
+    // unusual for its `wFormatTag` (see `audio_strh_violation`). A
+    // normal open accepts it — "for audio streams, this number should
+    // be the same as the nBlockAlign member" (AVI 1.0 §AVISTREAMHEADER)
+    // describes exactly the block-framed compressed streams the check
+    // objects to — and reports it through
+    // `AviDemuxer::audio_sample_size_mismatches`.
+    let _ = lenient;
+    if strict_cross_validate {
         for (i, ai) in audio_infos.iter().enumerate() {
             let info = match ai {
                 Some(v) => v,
@@ -739,8 +850,35 @@ fn open_avi_inner(
     // fields, and a hostile `0xFFFFFFFF x 0xFFFFFFFF` pair overflows
     // i64 (round-442 fuzz finding) — a nonsense header saturates the
     // derived duration instead of aborting the open.
+    //
+    // A length the file has no room for is not a length: a writer that
+    // could not seek back (a pipe, a live capture) leaves a placeholder
+    // in `dwTotalFrames` / `dwLength`. Every tick of a frame-per-chunk
+    // stream costs at least a chunk header, every tick of a
+    // sample-sized audio stream `dwSampleSize` bytes; a count past what
+    // `movi` can hold is reported as unknown.
+    let movi_bytes: u64 = movi_segments
+        .iter()
+        .map(|&(start, end)| end.saturating_sub(start))
+        .sum();
+    for (i, st) in streams.iter_mut().enumerate() {
+        let per_tick = match stream_sample_sizes.get(i).copied().flatten() {
+            Some(n) if st.params.media_type == MediaType::Audio => u64::from(n),
+            _ => 8,
+        };
+        if st
+            .duration
+            .is_some_and(|len| (len as u64).saturating_mul(per_tick) > movi_bytes)
+        {
+            st.duration = None;
+        }
+    }
     let duration_micros: i64 = match avih {
-        Some(h) if h.micro_sec_per_frame > 0 && h.total_frames > 0 => {
+        Some(h)
+            if h.micro_sec_per_frame > 0
+                && h.total_frames > 0
+                && u64::from(h.total_frames).saturating_mul(8) <= movi_bytes =>
+        {
             (h.total_frames as i64).saturating_mul(h.micro_sec_per_frame as i64)
         }
         _ => 0,
@@ -1561,7 +1699,6 @@ fn open_avi_inner(
     // (index-aligned with `palette_change_data`); only computable from
     // the static idx1 listing, so populated alongside the eager walk.
     let mut palette_change_positions: Vec<Vec<u64>> = vec![Vec::new(); streams.len()];
-    let mut sideband_data_loaded = false;
     // Round-285: `rec ` LIST entries recorded in idx1 (AVI 1.0 §"AVI
     // Index Entries": idx1 carries "entries for each data chunk,
     // including 'rec ' chunks"). Collected by `build_idx_table` while
@@ -1603,6 +1740,11 @@ fn open_avi_inner(
         // nothing and the position table stays all-empty.
         let any_pc = palette_change_counts.iter().any(|&c| c != 0);
         let any_tx = text_chunk_counts.iter().any(|&c| c != 0);
+        // An index entry is 16 bytes and names any (offset, size) it
+        // likes; thousands of entries naming one large region would
+        // buffer it thousands of times. Genuine side-band chunks are
+        // disjoint, so together they cannot exceed the file.
+        let mut sideband_budget = file_len;
         if any_pc {
             read_sideband_data_from_idx1(
                 &mut *input,
@@ -1611,8 +1753,10 @@ fn open_avi_inner(
                 &streams,
                 *b"pc",
                 &mut palette_change_data,
+                &mut sideband_budget,
             );
-            palette_change_positions = compute_palette_change_positions(&raw, &streams);
+            palette_change_positions =
+                compute_palette_change_positions(&raw, &streams, &packet_chunk_suffix);
         }
         if any_tx {
             read_sideband_data_from_idx1(
@@ -1622,9 +1766,9 @@ fn open_avi_inner(
                 &streams,
                 *b"tx",
                 &mut text_chunk_data,
+                &mut sideband_budget,
             );
         }
-        sideband_data_loaded = true;
         // Round-394: streams DECLARED `txts` deliver their `##tx`
         // chunks as packets through `next_packet` — for those slots
         // the tx chunks are the stream's data, not side-band, so the
@@ -1640,7 +1784,8 @@ fn open_avi_inner(
                 }
             }
         }
-        let (table, recs) = build_idx_table(&mut *input, &raw, movi_start, &ticks)?;
+        let (table, recs) =
+            build_idx_table(&mut *input, &raw, movi_start, &ticks, &packet_chunk_suffix)?;
         idx1_rec_entries = recs;
         table
     } else {
@@ -1774,9 +1919,7 @@ fn open_avi_inner(
             let seg = seg_per_stream.entry(stream).or_default();
             let segment_index = *seg;
             *seg += 1;
-            let inside_movi = movi_segments
-                .iter()
-                .any(|&(start, end)| ix.qw_base_offset >= start && ix.qw_base_offset < end);
+            let inside_movi = movi_segment_containing(&movi_segments, ix.qw_base_offset).is_some();
             if !inside_movi {
                 metadata.push((
                     format!("avi:ix.{stream}.{segment_index}.base_outside_movi"),
@@ -2094,7 +2237,11 @@ fn open_avi_inner(
     // 2-field interlace.
     if !idx_table.is_empty() {
         const PART_BOTH: u32 = 0x0020 | 0x0040; // AVIIF_FIRSTPART | AVIIF_LASTPART
-        for s in 0..(streams.len() as u32) {
+        // A chunk id names its stream in two hex digits, so no index
+        // entry can belong to a stream past `ADDRESSABLE_STREAMS`:
+        // bounding the per-stream walks there keeps a hostile header
+        // with thousands of `strl` lists from turning them quadratic.
+        for s in 0..(streams.len().min(ADDRESSABLE_STREAMS) as u32) {
             // Skip streams that already produced an `avi:idx1.<n>.is_2field`
             // hint via the ix##-driven path above.
             if field2_streams_seen.contains(&s) {
@@ -2170,11 +2317,12 @@ fn open_avi_inner(
     // matches `IdxEntry::offset`.
     if !idx_table.is_empty() && !std_indexes.is_empty() {
         let primary_range = movi_segments.first().copied();
-        for (s_idx, _) in streams.iter().enumerate() {
+        let sideband_offsets = idx1_sideband_offsets(&idx_table);
+        for (s_idx, _) in streams.iter().enumerate().take(ADDRESSABLE_STREAMS) {
             let stream_id = s_idx as u32;
             let idx1_for_stream: Vec<(u64, u32)> = idx_table
                 .iter()
-                .filter(|e| e.stream == stream_id)
+                .filter(|e| e.stream == stream_id && e.data)
                 .map(|e| (e.offset, e.size))
                 .collect();
             if idx1_for_stream.is_empty() {
@@ -2199,10 +2347,10 @@ fn open_avi_inner(
                     continue;
                 }
                 for entry in &ix.entries {
-                    let header_off = ix
-                        .qw_base_offset
-                        .saturating_add(entry.dw_offset as u64)
-                        .saturating_sub(8);
+                    let header_off = ix.entry_header_offset(entry);
+                    if !sideband_offsets.is_empty() && sideband_offsets.contains(&header_off) {
+                        continue;
+                    }
                     ix_for_stream.push((header_off, entry.dw_size));
                 }
             }
@@ -2332,38 +2480,7 @@ fn open_avi_inner(
     // `ix##` entries not already keyed (OpenDML continuation segments,
     // or idx1-less files). Offsets in both forms name the chunk's 8-byte
     // header — exactly where `next_packet` sits when reading a payload.
-    // Round-415 perf: the map is built once per `open()` from every
-    // index entry in the file (one insert per packet chunk) and probed
-    // once per `next_packet`, so it's pre-sized to the exact entry
-    // count (no rehash-and-move churn while inserting thousands of
-    // entries) and keyed through the cheap multiplicative
-    // [`OffsetHasher`] instead of the DoS-resistant default hasher —
-    // the keys are file offsets we computed ourselves, not
-    // attacker-chosen map keys, so hash-flood resistance buys nothing
-    // here.
-    let keyframe_map_capacity =
-        idx_table.len() + std_indexes.iter().map(|ix| ix.entries.len()).sum::<usize>();
-    let mut keyframe_by_offset: OffsetKeyMap<bool> =
-        OffsetKeyMap::with_capacity_and_hasher(keyframe_map_capacity, Default::default());
-    for e in &idx_table {
-        keyframe_by_offset.insert(e.offset, (e.flags & AVIIF_KEYFRAME) != 0);
-    }
-    for ix in &std_indexes {
-        for e in &ix.entries {
-            let data_off = ix.qw_base_offset.saturating_add(e.dw_offset as u64);
-            // dwOffset points at chunk DATA; back off 8 to the header,
-            // matching `seek_via_std_indexes`'s resolution. A degenerate
-            // dwOffset < 8 (offset inside the qwBaseOffset header) is
-            // skipped rather than wrapping the subtraction.
-            if data_off < 8 {
-                continue;
-            }
-            let header_off = data_off - 8;
-            keyframe_by_offset
-                .entry(header_off)
-                .or_insert(e.is_keyframe);
-        }
-    }
+    let keyframe_by_offset = KeyframeTable::build(&idx_table, &std_indexes);
 
     // Per-stream, per-packet-ordinal keyframe vector for the public
     // `packet_is_keyframe` accessor. Unifies both index forms, picking
@@ -2385,20 +2502,31 @@ fn open_avi_inner(
     //
     // Zero-length chunks are left out (they never become packets, see
     // `next_packet`), and an all-key stream (`MJPG`) reads key throughout.
-    let all_key: Vec<bool> = streams.iter().map(is_all_key_stream).collect();
+    //
+    // A standard index lists frames only (OpenDML "Index Locations in
+    // RIFF File": palette changes "should not appear in the same Index
+    // List as ##dc chunks"); an entry that nevertheless names a chunk
+    // `idx1` identifies as side-band is left out as well.
+    let mut all_key = all_key_streams(&streams, &idx_table, &std_indexes);
+    let sideband_offsets = idx1_sideband_offsets(&idx_table);
     let mut ix_per_stream: Vec<Vec<bool>> = vec![Vec::new(); streams.len()];
     for ix in &std_indexes {
         if let Some(s) = parse_stream_index(&ix.chunk_id) {
             let s = s as usize;
             if s < ix_per_stream.len() {
                 for e in ix.entries.iter().filter(|e| e.dw_size != 0) {
+                    if !sideband_offsets.is_empty()
+                        && sideband_offsets.contains(&ix.entry_header_offset(e))
+                    {
+                        continue;
+                    }
                     ix_per_stream[s].push(e.is_keyframe || all_key[s]);
                 }
             }
         }
     }
     let mut idx1_kf_per_stream: Vec<Vec<bool>> = vec![Vec::new(); streams.len()];
-    for e in idx_table.iter().filter(|e| e.size != 0) {
+    for e in idx_table.iter().filter(|e| e.data && e.size != 0) {
         let s = e.stream as usize;
         if s < idx1_kf_per_stream.len() {
             idx1_kf_per_stream[s].push((e.flags & AVIIF_KEYFRAME) != 0 || all_key[s]);
@@ -2437,6 +2565,7 @@ fn open_avi_inner(
             };
             streams.push(audio);
             ticks.push(Tick::Packet);
+            all_key.push(true);
             DvType1 { video: video as u32, audio: streams.len() as u32 - 1 }
         });
 
@@ -2470,6 +2599,14 @@ fn open_avi_inner(
         })
         .collect();
 
+    // Everything `idx1` lists is accounted for (see
+    // `sideband_recorded_end`); the walk records what lies past it.
+    let sideband_recorded_end = idx_table
+        .iter()
+        .map(|e| e.offset.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+
     // Seek to start of first movi body for next_packet.
     input.seek(SeekFrom::Start(movi_start))?;
 
@@ -2487,7 +2624,6 @@ fn open_avi_inner(
         movi_start,
         movi_segments,
         current_segment: 0,
-        file_len,
         per_stream_counter: Vec::new(),
         metadata,
         duration_micros,
@@ -2519,7 +2655,7 @@ fn open_avi_inner(
         palette_change_data,
         palette_change_positions,
         text_chunk_data,
-        sideband_data_loaded,
+        sideband_recorded_end,
         video_strf: video_strfs,
         audio_strf: audio_strfs,
         stream_names,
@@ -2544,6 +2680,7 @@ fn open_avi_inner(
         top_level_disp,
         top_level_cset,
         keyframe_by_offset,
+        all_key,
         keyframe_per_stream,
         seek_cache: None,
     })
@@ -3445,6 +3582,8 @@ fn parse_strl<R: ReadSeek + ?Sized>(
     let mut super_index = SuperIndex::default();
     let mut vprp = VprpHeader::default();
     let mut strn_name: Option<String> = None;
+    let mut strn_raw: Option<Vec<u8>> = None;
+    let mut vprp_raw: Option<Vec<u8>> = None;
     let mut strd_bytes: Option<Vec<u8>> = None;
     while r.stream_position()? < end_pos {
         let hdr = match read_chunk_header(r)? {
@@ -3472,6 +3611,7 @@ fn parse_strl<R: ReadSeek + ?Sized>(
                 let body = read_body_bounded(r, hdr.size)?;
                 skip_pad(r, hdr.size)?;
                 strn_name = parse_strn_body(&body);
+                strn_raw = Some(body);
             }
             b"strd" => {
                 // AVI 1.0 §"AVI Stream Headers" (round-89): optional
@@ -3545,6 +3685,7 @@ fn parse_strl<R: ReadSeek + ?Sized>(
                 if let Some(parsed) = parse_vprp(&body) {
                     vprp = parsed;
                 }
+                vprp_raw = Some(body);
             }
             _ => {
                 skip_chunk(r, &hdr)?;
@@ -3585,7 +3726,22 @@ fn parse_strl<R: ReadSeek + ?Sized>(
         }
     };
     let strf = strf_buf.unwrap_or_default();
-    let parsed = build_stream(index, &strh, &strf, codecs)?;
+    let mut parsed = build_stream(index, &strh, &strf, codecs)?;
+    // The stream's header chunks, verbatim, as container track records:
+    // the muxer writes them back when they still describe the stream,
+    // so a remux keeps every field this crate has no model for.
+    let records = &mut parsed.0.params.options;
+    records.insert(crate::packaging::REC_STRH, crate::packaging::hex(&strh));
+    records.insert(crate::packaging::REC_STRF, crate::packaging::hex(&strf));
+    if let Some(b) = &strd_bytes {
+        records.insert(crate::packaging::REC_STRD, crate::packaging::hex(b));
+    }
+    if let Some(b) = &strn_raw {
+        records.insert(crate::packaging::REC_STRN, crate::packaging::hex(b));
+    }
+    if let Some(b) = &vprp_raw {
+        records.insert(crate::packaging::REC_VPRP, crate::packaging::hex(b));
+    }
     Ok((
         Some(parsed.0),
         Some(parsed.1),
@@ -4485,15 +4641,29 @@ fn super_index_stale_targets(
     stream_index: u32,
 ) -> Vec<(usize, u64)> {
     let mut out = Vec::new();
+    if sx.entries.is_empty() {
+        return out;
+    }
+    // Header offsets of this stream's `ix##` chunks, hashed once: a
+    // hostile file can pair a long super-index with thousands of tiny
+    // `ix##` chunks, and a scan per entry would be quadratic.
+    // (No chunk id can name a stream past `ADDRESSABLE_STREAMS`, so
+    // such a stream has no `ix##` to look through.)
+    let found: std::collections::HashSet<u64> = std_indexes
+        .iter()
+        .take(if (stream_index as usize) < ADDRESSABLE_STREAMS {
+            usize::MAX
+        } else {
+            0
+        })
+        .filter(|ix| ix.chunk_offset != 0 && parse_stream_index(&ix.chunk_id) == Some(stream_index))
+        .map(|ix| ix.chunk_offset)
+        .collect();
     for (k, e) in sx.entries.iter().enumerate() {
         if e.qw_offset == 0 {
             continue;
         }
-        let hit = std_indexes.iter().any(|ix| {
-            ix.chunk_offset != 0
-                && ix.chunk_offset == e.qw_offset
-                && parse_stream_index(&ix.chunk_id) == Some(stream_index)
-        });
+        let hit = found.contains(&e.qw_offset);
         if !hit {
             out.push((k, e.qw_offset));
         }
@@ -5018,13 +5188,26 @@ fn build_stream(
             // when the legacy `wFormatTag` is the EXTENSIBLE escape
             // hatch per docs/container/riff/waveformatextensible/
             // README §"What's covered".
-            let wfex = if format_tag == WAVE_FORMAT_EXTENSIBLE && !strf.is_empty() {
-                Some(parse_waveformatextensible(strf)?)
+            // An extensible tag over a header too short for the 22-byte
+            // extension reads as a plain (unrecognised) tag.
+            let wfex = if format_tag == WAVE_FORMAT_EXTENSIBLE {
+                parse_waveformatextensible(strf).ok()
             } else {
                 None
             };
 
-            let tag = CodecTag::wave_format(format_tag);
+            // `WAVE_FORMAT_EXTENSIBLE` names the codec by SubFormat
+            // GUID. A GUID of the `xxxxxxxx-0000-0010-8000-00aa00389b71`
+            // family wraps a `wFormatTag` in its first DWORD
+            // (docs/container/riff/waveformatextensible/): the stream
+            // is that codec, resolved — and reported in `params.tag` —
+            // exactly as if the tag stood in a plain `WAVEFORMATEX`.
+            let inner_tag = wfex
+                .as_ref()
+                .and_then(|wfe| wfe.subformat.ksdataformat_tag())
+                .filter(|&t| t != WAVE_FORMAT_EXTENSIBLE);
+            let codec_tag = inner_tag.unwrap_or(format_tag);
+            let tag = CodecTag::wave_format(codec_tag);
             let mut ctx = ProbeContext::new(&tag).header(strf);
             if let Some(w) = &wfx {
                 ctx = ctx
@@ -5032,70 +5215,40 @@ fn build_stream(
                     .channels(w.channels)
                     .sample_rate(w.samples_per_sec);
             }
-            // Codec id resolution path:
-            // 1. Try the codec registry against `CodecTag::wave_format(format_tag)`
-            //    (legacy path). Registered codecs for `0xFFFE` could
-            //    re-dispatch via `ctx.header` — we keep that surface
-            //    so a future codec crate can claim the EXTENSIBLE tag.
-            // 2. For extensible streams, prefer the SubFormat GUID's
-            //    well-known mapping (PCM / IEEE_FLOAT / ALAW / MULAW
-            //    / ADPCM / MPEG / DRM) over the synthetic
-            //    `avi:tag_fffe` placeholder the legacy fallback would
-            //    produce — the GUID is the actual codec id.
-            // 3. Fall back to the legacy depth-aware
-            //    `audio_codec_id_fallback`.
+            // Codec id: the registry's claim on the tag; failing that
+            // the well-known SubFormat GUIDs and the PCM depths; failing
+            // that a placeholder naming the GUID or the tag.
+            //
+            // The wire sample is `wBitsPerSample` wide — "the container
+            // size" — whatever `wValidBitsPerSample` says of the
+            // precision inside it (a 24-bit signal "can use a 32-bit
+            // container size"), so the container size picks the PCM
+            // flavour.
             let codec_id = codecs.resolve_tag(&ctx).unwrap_or_else(|| {
                 if let Some(wfe) = &wfex {
-                    // For depth-aware PCM/IEEE_FLOAT resolution, the
-                    // SubFormat's `wValidBitsPerSample` is the actual
-                    // codec precision (e.g. 24 for 24-in-32 PCM); fall
-                    // back to the WAVEFORMATEX `wBitsPerSample`
-                    // container size only when the union member is
-                    // zero (writers in the wild sometimes leave it
-                    // unset, in which case the container size is the
-                    // best available proxy).
-                    let depth = if wfe.valid_bits_per_sample > 0 {
-                        wfe.valid_bits_per_sample
-                    } else {
-                        bits
-                    };
-                    if let Some(hint) = subformat_codec_hint(&wfe.subformat, depth) {
+                    if let Some(hint) = subformat_codec_hint(&wfe.subformat, bits) {
                         return CodecId::new(hint);
                     }
-                    // Unknown SubFormat — synthesise an `avi:guid_<...>`
-                    // id so downstream `make_decoder` lookup fails
-                    // cleanly with a CodecNotFound naming the actual
-                    // GUID rather than the opaque `0xFFFE` tag.
-                    return CodecId::new(format!("avi:guid_{}", wfe.subformat.display()));
+                    if inner_tag.is_none() {
+                        return CodecId::new(format!("avi:guid_{}", wfe.subformat.display()));
+                    }
                 }
-                audio_codec_id_fallback(format_tag, bits)
+                audio_codec_id_fallback(codec_tag, bits)
             });
             let mut p = CodecParameters::audio(codec_id.clone());
-            // Stamp the on-wire wFormatTag onto the params for
-            // round-trip preservation.
-            p.tag = Some(CodecTag::wave_format(format_tag));
+            p.tag = Some(CodecTag::wave_format(codec_tag));
             if let Some(w) = &wfx {
                 p.channels = Some(w.channels);
                 p.sample_rate = Some(w.samples_per_sec);
-                p.extradata = w.extradata.clone();
+                // Codec configuration: the `cbSize` bytes, less the
+                // 22-byte extension (valid bits, channel mask,
+                // SubFormat) of an extensible header.
+                p.extradata = match &wfex {
+                    Some(_) => w.extradata.get(22..).unwrap_or_default().to_vec(),
+                    None => w.extradata.clone(),
+                };
                 p.options.insert("block_align", w.block_align.to_string());
-                // For extensible streams, prefer the SubFormat's
-                // wValidBitsPerSample for the sample-format hint —
-                // matches what the underlying codec actually decodes
-                // (24-in-32 PCM uses S24, not S32, even when the
-                // container is 32 bits). Fall back to the container
-                // size when the extension union is zero.
-                let depth_for_format = wfex
-                    .as_ref()
-                    .map(|wfe| {
-                        if wfe.valid_bits_per_sample > 0 {
-                            wfe.valid_bits_per_sample
-                        } else {
-                            w.bits_per_sample
-                        }
-                    })
-                    .unwrap_or(w.bits_per_sample);
-                p.sample_format = sample_format_for(codec_id.as_str(), depth_for_format);
+                p.sample_format = sample_format_for(codec_id.as_str(), w.bits_per_sample);
                 p.bit_rate = if w.avg_bytes_per_sec > 0 {
                     Some(w.avg_bytes_per_sec as u64 * 8)
                 } else {
@@ -5109,7 +5262,7 @@ fn build_stream(
             // validator runs in `open_avi` (or is skipped by
             // `open_avi_lenient`).
             audio_info = Some(AudioStrhInfo {
-                format_tag,
+                format_tag: codec_tag,
                 sample_size,
                 // nBlockAlign from the parsed WAVEFORMATEX (0 when the
                 // strf had no parsable WAVEFORMATEX — e.g. a 0-byte
@@ -5200,7 +5353,10 @@ fn build_stream(
         index,
         time_base,
         duration,
-        start_time: Some(0),
+        // "Starting time for this stream … it can specify a delay time
+        // for a stream that does not start concurrently with the file"
+        // (AVI 1.0 §AVISTREAMHEADER `dwStart`), in stream ticks.
+        start_time: Some(i64::from(start_raw)),
         params,
     };
     Ok((
@@ -5403,6 +5559,7 @@ fn audio_codec_id_fallback(format_tag: u16, bits: u16) -> CodecId {
             8 => "pcm_u8",
             24 => "pcm_s24le",
             32 => "pcm_s32le",
+            64 => "pcm_s64le",
             _ => "pcm_s16le",
         },
         0x0003 => match bits {
@@ -5435,6 +5592,26 @@ fn sample_format_for(codec: &str, bits: u16) -> Option<SampleFormat> {
             _ => None,
         },
     }
+}
+
+/// Read a chunk body already known to end inside the file (so its
+/// size is bounded by the file's, whatever the header claims): one
+/// allocation of exactly the body, no growth steps. A multi-megabyte
+/// frame read through [`read_body_bounded`] is moved seven times on
+/// its way from 64 KiB to its final size.
+fn read_body_within_file<R: std::io::Read + ?Sized>(r: &mut R, size: u32) -> Result<Vec<u8>> {
+    let total = size as usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(total);
+    let mut bounded = <&mut R as std::io::Read>::take(&mut *r, size as u64);
+    let got = std::io::Read::read_to_end(&mut bounded, &mut buf)?;
+    if got < total {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "AVI: truncated chunk body",
+        )
+        .into());
+    }
+    Ok(buf)
 }
 
 fn read_body_bounded<R: std::io::Read + ?Sized>(r: &mut R, size: u32) -> Result<Vec<u8>> {
@@ -5471,15 +5648,6 @@ fn read_body_bounded<R: std::io::Read + ?Sized>(r: &mut R, size: u32) -> Result<
     Ok(buf)
 }
 
-/// The up to `size` bytes of a chunk body the input still has (fewer at
-/// the end of the file), with [`read_body_bounded`]'s allocation bound.
-fn read_body_partial<R: std::io::Read + ?Sized>(r: &mut R, size: u32) -> Result<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::with_capacity((size as usize).min(64 * 1024) + 64);
-    let mut bounded = <&mut R as std::io::Read>::take(&mut *r, size as u64);
-    std::io::Read::read_to_end(&mut bounded, &mut buf)?;
-    Ok(buf)
-}
-
 /// Probe the underlying stream's total length by seeking to end and
 /// restoring the original position. Used for truncated-head clamping
 /// of declared `RIFF` / `LIST` sizes (see module-level
@@ -5489,6 +5657,12 @@ fn probe_file_len<R: ReadSeek + ?Sized>(r: &mut R) -> Result<u64> {
     let end = r.seek(SeekFrom::End(0))?;
     r.seek(SeekFrom::Start(cur))?;
     Ok(end)
+}
+
+/// True if `e` is an `Error::Io` wrapping a `std::io::ErrorKind::UnexpectedEof`.
+/// Used to translate truncated-tail body reads into a clean `Error::Eof`.
+fn is_unexpected_eof(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
 /// Parse a raw `idx1` body, decide whether the recorded offsets are
@@ -5563,6 +5737,7 @@ fn read_sideband_data_from_idx1<R: ReadSeek + ?Sized>(
     streams: &[StreamInfo],
     suffix: [u8; 2],
     out: &mut [Vec<Vec<u8>>],
+    budget: &mut u64,
 ) {
     if raw.len() < 16 || out.len() < streams.len() {
         return;
@@ -5634,8 +5809,16 @@ fn read_sideband_data_from_idx1<R: ReadSeek + ?Sized>(
         if r.seek(SeekFrom::Start(chunk_off + 8)).is_err() {
             continue;
         }
+        if u64::from(size) > *budget {
+            // More side-band bytes claimed than the file holds: the
+            // entries overlap. Keep what was read; stop buffering.
+            break;
+        }
         match read_body_bounded(r, size) {
-            Ok(body) => out[s].push(body),
+            Ok(body) => {
+                *budget -= body.len() as u64;
+                out[s].push(body);
+            }
             Err(_) => continue,
         }
     }
@@ -5658,7 +5841,11 @@ fn read_sideband_data_from_idx1<R: ReadSeek + ?Sized>(
 /// idx1 entries are the canonical static list of every chunk in `movi`,
 /// in file order, so a single linear pass over the raw entries is
 /// enough — no seeking, no body reads.
-fn compute_palette_change_positions(raw: &[u8], streams: &[StreamInfo]) -> Vec<Vec<u64>> {
+fn compute_palette_change_positions(
+    raw: &[u8],
+    streams: &[StreamInfo],
+    packet_suffixes: &[[u8; 2]],
+) -> Vec<Vec<u64>> {
     let mut out: Vec<Vec<u64>> = vec![Vec::new(); streams.len()];
     if raw.len() < 16 {
         return out;
@@ -5676,14 +5863,21 @@ fn compute_palette_change_positions(raw: &[u8], streams: &[StreamInfo]) -> Vec<V
             continue;
         }
         let suffix = [ckid[2], ckid[3]];
+        let size = u32::from_le_bytes([
+            raw[base + 12],
+            raw[base + 13],
+            raw[base + 14],
+            raw[base + 15],
+        ]);
         if suffix == *b"pc" {
             // Record the running data-packet count for this stream as
             // this delta's position, then leave the count unchanged —
             // a palette change is side-band, not a data packet.
             out[stream].push(data_counts[stream]);
-        } else if suffix == *b"tx" {
-            // Text/subtitle is also side-band: not a data packet.
-        } else {
+        } else if is_packet_chunk_suffix(suffix, packet_suffixes.get(stream).copied()) && size != 0
+        {
+            // Exactly the chunks `next_packet` returns: side-band text
+            // and zero-length frame slots are not packets.
             data_counts[stream] = data_counts[stream].saturating_add(1);
         }
     }
@@ -5695,6 +5889,7 @@ fn build_idx_table<R: ReadSeek + ?Sized>(
     raw: &[u8],
     movi_start: u64,
     ticks: &[Tick],
+    packet_suffixes: &[[u8; 2]],
 ) -> Result<(Vec<IdxEntry>, Vec<Idx1RecEntry>)> {
     if raw.len() < 16 {
         return Ok((Vec::new(), Vec::new()));
@@ -5801,6 +5996,10 @@ fn build_idx_table<R: ReadSeek + ?Sized>(
             offset: abs,
             size,
             pts: 0,
+            data: is_packet_chunk_suffix(
+                [ckid[2], ckid[3]],
+                packet_suffixes.get(stream as usize).copied(),
+            ),
         });
     }
 
@@ -5811,6 +6010,12 @@ fn build_idx_table<R: ReadSeek + ?Sized>(
     for e in entries.iter_mut() {
         let s = e.stream as usize;
         e.pts = per_stream_pts[s];
+        if !e.data {
+            // Side-band (`##pc` palette change, `##tx` text on a
+            // non-text stream): `next_packet` does not advance the
+            // stream clock over it, so neither does the index walk.
+            continue;
+        }
         let bump = ticks[s].advance(e.size as usize) as i64;
         per_stream_pts[s] = per_stream_pts[s].saturating_add(bump);
     }
@@ -6002,7 +6207,7 @@ struct DvType1 {
 /// Implements [`oxideav_core::Demuxer`] for the usual streams /
 /// next_packet / seek_to / metadata / duration_micros entry points.
 pub struct AviDemuxer {
-    input: Box<dyn ReadSeek>,
+    input: Box<crate::bufio::BufferedInput>,
     streams: Vec<StreamInfo>,
     /// For each stream, the expected 2-byte chunk-name suffix in `movi`.
     packet_chunk_suffix: Vec<[u8; 2]>,
@@ -6032,10 +6237,6 @@ pub struct AviDemuxer {
     /// Index into `movi_segments` of the segment `next_packet` is
     /// currently walking.
     current_segment: usize,
-    /// Bytes physically in the input. A chunk the end of the file cuts
-    /// short comes out with the bytes present, flagged corrupt, as
-    /// FFmpeg's `av_get_packet` returns a short read.
-    file_len: u64,
     /// Running packet counter per stream — used to synthesise PTS.
     per_stream_counter: Vec<u64>,
     metadata: Vec<(String, String)>,
@@ -6317,7 +6518,7 @@ pub struct AviDemuxer {
     /// the packet-sequence-based [`AviDemuxer::effective_palette_at`]:
     /// a delta with preceding-count `p` is in effect for every data
     /// packet of sequence `>= p`. Populated only when the eager `idx1`
-    /// walk supplied the data (`sideband_data_loaded == true`); empty
+    /// walk supplied the data; empty
     /// for `idx1`-less files, where the packet-sequence accessor can't
     /// place the deltas and returns `None`.
     palette_change_positions: Vec<Vec<u64>>,
@@ -6328,12 +6529,13 @@ pub struct AviDemuxer {
     /// caption / subtitle / cuepoint string written by
     /// [`crate::muxer::AviMuxer::write_text_chunk`].
     text_chunk_data: Vec<Vec<Vec<u8>>>,
-    /// `true` once the side-band data buffers have been populated from
-    /// `idx1` at `open()` time. The lazy `next_packet` skip-and-buffer
-    /// path checks this flag to avoid double-appending the same chunks
-    /// once the eager path already cached them. `false` for `idx1`-less
-    /// (OpenDML-only) files where `next_packet` is the only producer.
-    sideband_data_loaded: bool,
+    /// File offset below which every side-band chunk has been counted
+    /// and buffered: just past the last chunk `idx1` lists after
+    /// `open()`, then advanced by the `movi` walk (which records the
+    /// side-band chunks `idx1` does not reach — `RIFF AVIX` segments,
+    /// the tail of a file whose index was cut short — exactly once,
+    /// however often a seek makes the walk pass them again).
+    sideband_recorded_end: u64,
     /// Per-video-stream BMIH-derived side-info (top-down orientation,
     /// `BI_BITFIELDS` color masks) — round-19 candidates 1+2 per VfW
     /// `wingdi.h` §"biHeight sign rules" and §"BI_BITFIELDS". Indexed
@@ -6695,15 +6897,18 @@ pub struct AviDemuxer {
     /// [`build_idx_table`]'s offset-base probe; ix## via
     /// `qw_base_offset + dwOffset - 8`), which is exactly the position
     /// `next_packet` is at when it reads each payload chunk. Keying on
-    /// that offset lets `next_packet` stamp the true keyframe flag in
-    /// O(1) without re-deriving per-stream packet ordinals.
+    /// that offset lets `next_packet` stamp the true keyframe flag
+    /// without re-deriving per-stream packet ordinals.
     ///
     /// Empty when the file carries neither an `idx1` nor any parseable
     /// `ix##` index; in that case `next_packet` falls back to flagging
     /// every payload chunk as a keyframe (the historical behaviour —
     /// correct for the all-intra / uncompressed streams that are the
     /// only ones a no-index AVI 1.0 file can describe randomly).
-    keyframe_by_offset: OffsetKeyMap<bool>,
+    keyframe_by_offset: KeyframeTable,
+    /// Per stream: every data chunk is a key frame whatever its index
+    /// entry says (see [`all_key_streams`]).
+    all_key: Vec<bool>,
     /// Per-stream keyframe flags in packet order, unifying idx1 and
     /// `ix##`. Outer index is `stream_index`, inner index is the
     /// zero-based packet ordinal `next_packet` assigns. Backs the
@@ -8039,6 +8244,26 @@ struct StdIndexEntry {
     dw_offset_field2: u32,
 }
 
+/// File offsets of the chunk headers `idx1` identifies as side-band
+/// (`##pc`, `##tx` on a non-text stream). Empty for the usual file.
+fn idx1_sideband_offsets(idx_table: &[IdxEntry]) -> std::collections::HashSet<u64> {
+    idx_table
+        .iter()
+        .filter(|e| !e.data)
+        .map(|e| e.offset)
+        .collect()
+}
+
+impl StdIndex {
+    /// File offset of the 8-byte chunk header entry `e` points at
+    /// (`qwBaseOffset + dwOffset` names the chunk data).
+    fn entry_header_offset(&self, e: &StdIndexEntry) -> u64 {
+        self.qw_base_offset
+            .saturating_add(e.dw_offset as u64)
+            .saturating_sub(8)
+    }
+}
+
 /// One `ix##` AVISTDINDEX chunk parsed out of a `movi` LIST.
 #[derive(Clone, Debug)]
 struct StdIndex {
@@ -8100,8 +8325,13 @@ struct IdxEntry {
     /// File-absolute offset of the chunk header (8-byte `ckid` + size).
     offset: u64,
     /// Payload size as recorded in idx1.
-    #[allow(dead_code)]
     size: u32,
+    /// Whether the entry names a data chunk of its stream — one
+    /// `next_packet` returns (or, when zero-length, counts as a frame
+    /// slot). False for side-band chunks: `##pc` palette changes and
+    /// `##tx` text riding on a non-text stream, which take no time slot
+    /// and are never packets or seek landing points.
+    data: bool,
     /// Synthesised PTS at this entry (in the stream's time base). Matches
     /// `per_stream_counter[stream]` right after `next_packet` finishes
     /// returning the packet pointed to by this entry.
@@ -8197,14 +8427,23 @@ impl Demuxer for AviDemuxer {
                 // Continue: next iteration will consume its nested chunks.
                 continue;
             }
-            // End of movi guard in case sizes disagree. A chunk cut by
-            // the end of the file (the segment runs to it) is read as far
-            // as the file goes, as FFmpeg reads it; one past a segment
-            // that ends earlier stops the walk.
-            let body_end = self.input.stream_position()? + hdr.size as u64;
-            let cut_by_eof = body_end > self.file_len && current_end >= self.file_len;
-            if body_end > current_end && !cut_by_eof {
-                return self.finish_mpa();
+            // End of movi guard in case sizes disagree.
+            let body_start = self.input.stream_position()?;
+            let body_end = body_start + hdr.size as u64;
+            // A chunk running past the end of the last `movi`: the file
+            // was cut short. What is there of a stream's final chunk is
+            // still handed out, flagged corrupt — the head of a frame
+            // can be worth decoding, and the caller is told.
+            let mut hdr = hdr;
+            let mut cut_short = false;
+            if body_end > current_end {
+                let left = current_end.saturating_sub(body_start);
+                let last = self.current_segment + 1 == self.movi_segments.len();
+                if !last || left == 0 {
+                    return self.finish_mpa();
+                }
+                hdr.size = left as u32; // `left < hdr.size`
+                cut_short = true;
             }
             if hdr.id == *b"JUNK" || hdr.id == *b"junk" {
                 skip_chunk(&mut *self.input, &hdr)?;
@@ -8216,79 +8455,17 @@ impl Demuxer for AviDemuxer {
                 if (idx as usize) < self.packet_chunk_suffix.len() {
                     let expected = self.packet_chunk_suffix[idx as usize];
                     let suffix = [hdr.id[2], hdr.id[3]];
-                    // Round-8 candidate 3: explicitly recognise `xxpc`
-                    // VfW palette-change chunks. They're not regular
-                    // video data so we still skip them from the packet
-                    // stream, but we bump the per-stream counter
-                    // (lazily — the static idx1 scan in `open()`
-                    // already covers files with idx1; this catches
-                    // idx1-less files where the runtime walk is the
-                    // only path that sees these chunks). The cap
-                    // doubles as a guard against malformed files
-                    // declaring billions of palette changes.
-                    if suffix == *b"pc" {
-                        let s = idx as usize;
-                        if self.palette_change_counts.len() <= s {
-                            self.palette_change_counts.resize(s + 1, 0);
-                        }
-                        self.palette_change_counts[s] =
-                            self.palette_change_counts[s].saturating_add(1);
-                        // Round-12 C1: also buffer the body so
-                        // `palette_change_data(stream)` can return it.
-                        // Skip when the eager `idx1` walk in `open()`
-                        // already populated the buffer (avoids double-
-                        // append on idx1-bearing files where
-                        // `next_packet` re-walks the same chunks).
-                        if self.sideband_data_loaded {
-                            skip_chunk(&mut *self.input, &hdr)?;
-                        } else {
-                            if self.palette_change_data.len() <= s {
-                                self.palette_change_data.resize(s + 1, Vec::new());
-                            }
-                            match read_body_bounded(&mut *self.input, hdr.size) {
-                                Ok(body) => {
-                                    skip_pad(&mut *self.input, hdr.size)?;
-                                    self.palette_change_data[s].push(body);
-                                }
-                                Err(_) => {
-                                    skip_chunk(&mut *self.input, &hdr)?;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    // Round-10 C1: explicitly recognise `xxtx`
-                    // text/subtitle chunks per `mmsystem.h`'s
-                    // text-stream FourCC family. Same handling shape
-                    // as `xxpc` — skip from the packet stream, bump
-                    // the per-stream counter so the metadata key
-                    // `avi:text_chunk.<stream>` and the typed
-                    // [`AviDemuxer::text_chunk_count`] accessor stay
-                    // in sync with what the static idx1 scan
-                    // produced for files that have an idx1.
-                    if suffix == *b"tx" && expected != *b"tx" {
-                        let s = idx as usize;
-                        if self.text_chunk_counts.len() <= s {
-                            self.text_chunk_counts.resize(s + 1, 0);
-                        }
-                        self.text_chunk_counts[s] = self.text_chunk_counts[s].saturating_add(1);
-                        // Round-12 C1: same body-buffer hookup as `xxpc`.
-                        if self.sideband_data_loaded {
-                            skip_chunk(&mut *self.input, &hdr)?;
-                        } else {
-                            if self.text_chunk_data.len() <= s {
-                                self.text_chunk_data.resize(s + 1, Vec::new());
-                            }
-                            match read_body_bounded(&mut *self.input, hdr.size) {
-                                Ok(body) => {
-                                    skip_pad(&mut *self.input, hdr.size)?;
-                                    self.text_chunk_data[s].push(body);
-                                }
-                                Err(_) => {
-                                    skip_chunk(&mut *self.input, &hdr)?;
-                                }
-                            }
-                        }
+                    // Side-band chunks — `##pc` palette changes, and
+                    // `##tx` text riding on a non-text stream — are not
+                    // packets: they are counted and their bodies kept
+                    // for the typed accessors (once per chunk).
+                    if suffix == *b"pc" || (suffix == *b"tx" && expected != *b"tx") {
+                        self.note_sideband_chunk(
+                            idx as usize,
+                            suffix == *b"tx",
+                            &hdr,
+                            chunk_header_off,
+                        )?;
                         continue;
                     }
                     let accept = suffix == expected
@@ -8315,15 +8492,18 @@ impl Demuxer for AviDemuxer {
                         continue;
                     }
                     if accept {
-                        // av_get_packet: a body the file cuts short comes
-                        // out as far as it goes, flagged corrupt (nothing
-                        // at all ends the walk).
-                        let data = read_body_partial(&mut *self.input, hdr.size)?;
-                        let corrupt = data.len() < hdr.size as usize;
-                        if data.is_empty() && corrupt {
-                            return self.finish_mpa();
-                        }
-                        if !corrupt {
+                        // The body lies inside its `movi` segment, and
+                        // segments are clamped to the file: allocate it
+                        // at its size in one step.
+                        let data = match read_body_within_file(&mut *self.input, hdr.size) {
+                            Ok(d) => d,
+                            Err(e) if is_unexpected_eof(&e) => {
+                                // The source ended early after all.
+                                return self.finish_mpa();
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if !cut_short {
                             skip_pad(&mut *self.input, hdr.size)?;
                         }
                         let data = match self.raw_layouts.get(idx as usize) {
@@ -8345,12 +8525,13 @@ impl Demuxer for AviDemuxer {
                         }
                         let stream = &self.streams[idx as usize];
                         // avidec.c: the timestamp counts packets, started
-                        // blocks or bytes over the sample size (`Tick`).
-                        let pts = counter as i64;
+                        // blocks or bytes over the sample size (`Tick`),
+                        // offset by `strh.dwStart`.
+                        let pts = (counter as i64).saturating_add(self.start_ticks(idx));
                         let mut pkt = Packet::new(idx, stream.time_base, data);
                         pkt.pts = Some(pts);
                         pkt.dts = Some(pts);
-                        pkt.flags.corrupt = corrupt;
+                        pkt.flags.corrupt = cut_short;
                         // Stamp the TRUE keyframe flag from the per-chunk
                         // index (idx1 `AVIIF_KEYFRAME` or OpenDML `ix##`
                         // delta bit), keyed on this chunk's header offset.
@@ -8367,19 +8548,22 @@ impl Demuxer for AviDemuxer {
                         // entry left the flag clear.
                         pkt.flags.keyframe = self
                             .keyframe_by_offset
-                            .get(&chunk_header_off)
-                            .copied()
+                            .get(chunk_header_off)
                             .unwrap_or(true)
-                            || is_all_key_stream(stream);
+                            || self.all_key[idx as usize];
                         // Bump counter.
-                        self.per_stream_counter[idx as usize] =
-                            counter + tick.advance(pkt.data.len());
+                        let bump = tick.advance(pkt.data.len());
+                        if bump > 0 {
+                            pkt.duration = Some(bump.min(i64::MAX as u64) as i64);
+                        }
+                        self.per_stream_counter[idx as usize] = counter + bump;
                         if let Some(dv) = self.dv_type1.filter(|dv| dv.video == idx) {
                             let mut audio = Packet::new(dv.audio, pkt.time_base, pkt.data.clone());
                             let pts = if self.dv_audio_timed { None } else { pkt.pts };
                             self.dv_audio_timed = true;
                             audio.pts = pts;
                             audio.dts = pts;
+                            audio.duration = pkt.duration;
                             audio.flags.keyframe = true;
                             audio.flags.corrupt = pkt.flags.corrupt;
                             self.dv_audio_pending = Some(audio);
@@ -8407,6 +8591,42 @@ impl Demuxer for AviDemuxer {
         self.dv_audio_pending = None;
         self.dv_audio_timed = false;
         self.reset_mpa();
+        // Timestamps handed out are offset by the stream's `dwStart`;
+        // the index tables count from the stream's first sample.
+        let start = self.start_ticks(stream_index);
+        let landed = self.seek_to_ticks(stream_index, pts.saturating_sub(start))?;
+        Ok(landed.saturating_add(start))
+    }
+
+    fn metadata(&self) -> &[(String, String)] {
+        &self.metadata
+    }
+
+    fn duration_micros(&self) -> Option<i64> {
+        if self.duration_micros > 0 {
+            Some(self.duration_micros)
+        } else {
+            None
+        }
+    }
+}
+
+impl AviDemuxer {
+    /// The stream's `strh.dwStart` — "starting time for this stream …
+    /// it can specify a delay time for a stream that does not start
+    /// concurrently with the file" (AVI 1.0 §AVISTREAMHEADER) — in
+    /// stream ticks. Packet timestamps are offset by it.
+    fn start_ticks(&self, stream_index: u32) -> i64 {
+        self.stream_starts
+            .get(stream_index as usize)
+            .copied()
+            .flatten()
+            .map_or(0, i64::from)
+    }
+
+    /// [`Demuxer::seek_to`] in ticks counted from the stream's first
+    /// sample (no `dwStart` offset).
+    fn seek_to_ticks(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         if (stream_index as usize) >= self.streams.len() {
             return Err(Error::invalid(format!(
                 "AVI: stream index {stream_index} out of range"
@@ -8461,10 +8681,7 @@ impl Demuxer for AviDemuxer {
         if target_off < self.movi_start {
             target_off = self.movi_start;
         }
-        let seg = self
-            .movi_segments
-            .iter()
-            .position(|&(s, e)| target_off >= s && target_off < e)
+        let seg = movi_segment_containing(&self.movi_segments, target_off)
             .ok_or_else(|| Error::invalid("AVI: idx1 entry points past end of movi segments"))?;
         self.current_segment = seg;
         self.input.seek(SeekFrom::Start(target_off))?;
@@ -8513,18 +8730,6 @@ impl Demuxer for AviDemuxer {
         }
 
         Ok(landed_pts)
-    }
-
-    fn metadata(&self) -> &[(String, String)] {
-        &self.metadata
-    }
-
-    fn duration_micros(&self) -> Option<i64> {
-        if self.duration_micros > 0 {
-            Some(self.duration_micros)
-        } else {
-            None
-        }
     }
 }
 
@@ -8834,7 +9039,7 @@ impl AviDemuxer {
     /// effect for every data packet of sequence `>= p`.
     ///
     /// Computed from the static `idx1` listing, so it's available only
-    /// for files that carry an `idx1` (`sideband_data_loaded`). Returns
+    /// for files that carry an `idx1`. Returns
     /// an empty slice for `idx1`-less (OpenDML-only) files — where the
     /// packet-sequence accessor [`Self::effective_palette_at`] can't
     /// place the deltas — and for unknown `stream_index`.
@@ -9638,10 +9843,8 @@ impl AviDemuxer {
             let seg = seg_per_stream.entry(stream).or_default();
             let segment_index = *seg;
             *seg += 1;
-            let inside_movi = self
-                .movi_segments
-                .iter()
-                .any(|&(start, end)| ix.qw_base_offset >= start && ix.qw_base_offset < end);
+            let inside_movi =
+                movi_segment_containing(&self.movi_segments, ix.qw_base_offset).is_some();
             if !inside_movi {
                 out.push(StdIndexBaseOffsetViolation {
                     stream_index: stream,
@@ -9901,6 +10104,23 @@ impl AviDemuxer {
             .get(stream_index as usize)
             .copied()
             .flatten()
+    }
+
+    /// Audio streams whose `strh.dwSampleSize` is unusual for their
+    /// `wFormatTag`, as `(stream index, dwSampleSize)`: a per-frame
+    /// compressed codec ([`Self::audio_is_vbr`] `Some(true)`) with a
+    /// nonzero sample size, or PCM-family audio (`Some(false)`) with
+    /// zero. Informational — such a file opens and demuxes (a nonzero
+    /// `dwSampleSize` divides each chunk into that many-byte ticks, AVI
+    /// 1.0 §AVISTREAMHEADER); [`open_avi_strict`] refuses it instead.
+    pub fn audio_sample_size_mismatches(&self) -> Vec<(u32, u32)> {
+        (0..self.streams.len() as u32)
+            .filter_map(|i| {
+                let vbr = self.audio_is_vbr(i)?;
+                let size = self.stream_sample_size(i).unwrap_or(0);
+                (vbr != (size == 0)).then_some((i, size))
+            })
+            .collect()
     }
 
     /// Cross-check of each video stream's `AVISF_VIDEO_PALCHANGES` strh
@@ -11875,6 +12095,8 @@ impl AviDemuxer {
             )));
         }
         self.reset_mpa();
+        let start = self.start_ticks(stream_index);
+        let target_pts = target_pts.saturating_sub(start);
         if self.idx_table.is_empty() {
             return Err(Error::unsupported(
                 "AVI: seek_to_first_video_keyframe_after requires idx1 \
@@ -11884,7 +12106,7 @@ impl AviDemuxer {
         // First non-NO_TIME keyframe with pts >= target.
         let mut best: Option<&IdxEntry> = None;
         for e in &self.idx_table {
-            if e.stream != stream_index {
+            if e.stream != stream_index || !e.data || e.size == 0 {
                 continue;
             }
             if (e.flags & AVIIF_KEYFRAME) == 0 {
@@ -11908,6 +12130,8 @@ impl AviDemuxer {
         if best.is_none() {
             for e in &self.idx_table {
                 if e.stream != stream_index
+                    || !e.data
+                    || e.size == 0
                     || (e.flags & AVIIF_KEYFRAME) == 0
                     || (e.flags & AVIIF_NO_TIME) != 0
                 {
@@ -11930,10 +12154,7 @@ impl AviDemuxer {
         if target_off < self.movi_start {
             target_off = self.movi_start;
         }
-        let seg = self
-            .movi_segments
-            .iter()
-            .position(|&(s, e)| target_off >= s && target_off < e)
+        let seg = movi_segment_containing(&self.movi_segments, target_off)
             .ok_or_else(|| Error::invalid("AVI: idx1 entry points past end of movi segments"))?;
         self.current_segment = seg;
         self.input.seek(SeekFrom::Start(target_off))?;
@@ -11962,8 +12183,8 @@ impl AviDemuxer {
         // don't get a negative distance.
         let gop_distance = landed_pts.saturating_sub(target_pts).max(0);
         Ok(KeyframeSeekResult {
-            target_pts,
-            landed_pts,
+            target_pts: target_pts.saturating_add(start),
+            landed_pts: landed_pts.saturating_add(start),
             gop_distance,
         })
     }
@@ -12004,7 +12225,10 @@ impl AviDemuxer {
                 "AVI: seek_to_keyframe_strict_via_std_index requires OpenDML ix## standard indexes",
             ));
         }
-        let landed_pts = self.seek_via_std_indexes(stream_index, target_pts)?;
+        let start = self.start_ticks(stream_index);
+        let landed_pts = self
+            .seek_via_std_indexes(stream_index, target_pts.saturating_sub(start))?
+            .saturating_add(start);
         let gop_distance = target_pts.saturating_sub(landed_pts).max(0);
         Ok(KeyframeSeekResult {
             target_pts,
@@ -12053,10 +12277,7 @@ impl AviDemuxer {
             ))
         })?;
         // Find which segment hosts this offset.
-        let seg = self
-            .movi_segments
-            .iter()
-            .position(|&(s, e)| target_off >= s && target_off < e)
+        let seg = movi_segment_containing(&self.movi_segments, target_off)
             .ok_or_else(|| Error::invalid("AVI: ix## entry points outside of any movi segment"))?;
         self.current_segment = seg;
         self.input.seek(SeekFrom::Start(target_off))?;
@@ -12102,6 +12323,56 @@ impl AviDemuxer {
         Ok(landed_pts)
     }
 
+    /// A side-band chunk (`##pc`, or `##tx` on a non-text stream) met
+    /// by the `movi` walk at `header_off`, positioned just past its
+    /// header: count it and keep its body — once. Chunks below
+    /// `sideband_recorded_end` were recorded already, by the `idx1`
+    /// pass at `open()` or by an earlier walk (a seek back re-reads
+    /// them), and are only skipped. The recorded chunks are disjoint
+    /// byte ranges of the file, so the buffers can never hold more
+    /// than the file does.
+    fn note_sideband_chunk(
+        &mut self,
+        s: usize,
+        text: bool,
+        hdr: &crate::riff::ChunkHeader,
+        header_off: u64,
+    ) -> Result<()> {
+        if header_off < self.sideband_recorded_end {
+            return skip_chunk(&mut *self.input, hdr);
+        }
+        self.sideband_recorded_end = header_off
+            .saturating_add(8)
+            .saturating_add(hdr.padded_size());
+        let (counts, data) = if text {
+            (&mut self.text_chunk_counts, &mut self.text_chunk_data)
+        } else {
+            (
+                &mut self.palette_change_counts,
+                &mut self.palette_change_data,
+            )
+        };
+        if counts.len() <= s {
+            counts.resize(s + 1, 0);
+        }
+        counts[s] = counts[s].saturating_add(1);
+        if data.len() <= s {
+            data.resize(s + 1, Vec::new());
+        }
+        match read_body_bounded(&mut *self.input, hdr.size) {
+            Ok(body) => {
+                skip_pad(&mut *self.input, hdr.size)?;
+                data[s].push(body);
+            }
+            Err(_) => {
+                // Truncated body: the walk ends at the next read.
+                self.input
+                    .seek(SeekFrom::Start(self.sideband_recorded_end))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build [`SeekCache`] on first use (round-415 perf). The source
     /// tables are immutable after `open()`, so this runs at most once
     /// per demuxer.
@@ -12128,12 +12399,13 @@ fn build_seek_cache(
     ticks: &[Tick],
 ) -> SeekCache {
     let n = streams.len();
-    let all_key: Vec<bool> = streams.iter().map(is_all_key_stream).collect();
+    let all_key = all_key_streams(streams, idx_table, std_indexes);
     let mut idx1_keyframes: Vec<Vec<(i64, u64)>> = vec![Vec::new(); n];
     let mut idx1_kf_monotonic = vec![true; n];
     let mut idx1_entries: Vec<Vec<(u64, i64)>> = vec![Vec::new(); n];
     let mut idx1_off_globally_monotonic = true;
     let mut prev_global_off = 0u64;
+    let sideband_offsets = idx1_sideband_offsets(idx_table);
     for e in idx_table {
         if e.offset < prev_global_off {
             idx1_off_globally_monotonic = false;
@@ -12144,8 +12416,9 @@ fn build_seek_cache(
             continue;
         }
         idx1_entries[s].push((e.offset, e.pts));
-        // A zero-length chunk is never a packet, so never a landing point.
-        if e.size == 0 || ((e.flags & AVIIF_KEYFRAME) == 0 && !all_key[s]) {
+        // A side-band chunk or a zero-length chunk is never a packet,
+        // so never a landing point.
+        if !e.data || e.size == 0 || ((e.flags & AVIIF_KEYFRAME) == 0 && !all_key[s]) {
             continue;
         }
         if let Some(&(prev_pts, _)) = idx1_keyframes[s].last()
@@ -12176,11 +12449,14 @@ fn build_seek_cache(
             continue;
         }
         for e in &ix.entries {
-            let abs_off = ix.qw_base_offset.saturating_add(e.dw_offset as u64);
             // The std-index dwOffset points at the chunk *data*
             // (just past the 8-byte header). Our `next_packet`
             // expects to land on the chunk header, so back off 8.
-            let header_off = abs_off.saturating_sub(8);
+            let header_off = ix.entry_header_offset(e);
+            if !sideband_offsets.is_empty() && sideband_offsets.contains(&header_off) {
+                // Not a frame: takes no time slot, never a landing point.
+                continue;
+            }
             if let Some(&(prev_off, _)) = std_entries[s].last()
                 && header_off < prev_off
             {
@@ -12250,6 +12526,9 @@ fn seek_cache_select_keyframe(
     best.or_else(|| keyframes.first().copied())
 }
 
+/// Number of streams a `##xx` chunk id can name (two hex digits).
+const ADDRESSABLE_STREAMS: usize = 256;
+
 /// Parse "NNsf" where NN is two ASCII digits into the stream index.
 fn parse_stream_index(name: &[u8; 4]) -> Option<u32> {
     let h = ascii_hex(name[0])?;
@@ -12267,11 +12546,67 @@ fn ascii_hex(b: u8) -> Option<u8> {
     }
 }
 
+/// Whether a `##xx` chunk with two-character type `suffix` is a data
+/// chunk of a stream whose declared data suffix is `expected` — the
+/// rule `next_packet` applies: `##pc` palette changes are always
+/// side-band, `##tx` is data only on a text stream, and `dc` / `db` /
+/// `wb` are accepted on any stream.
+fn is_packet_chunk_suffix(suffix: [u8; 2], expected: Option<[u8; 2]>) -> bool {
+    suffix != *b"pc"
+        && (Some(suffix) == expected || suffix == *b"dc" || suffix == *b"db" || suffix == *b"wb")
+}
+
 /// Whether every frame of the stream is a key frame whatever its index
 /// says: `MJPG` — OpenDML AVI File Format Extensions §7.0, "In an AVI
 /// sequence all JPEG frames will be key frames".
 fn is_all_key_stream(stream: &StreamInfo) -> bool {
     stream.params.tag == Some(CodecTag::Fourcc(*b"MJPG"))
+}
+
+/// Per stream: every data chunk reads as a key frame.
+///
+/// Besides the `MJPG` rule ([`is_all_key_stream`]) this covers a stream
+/// whose index names frames but flags NONE of them key. `AVIIF_KEYFRAME`
+/// marks the frames that "do not need previous video information to be
+/// decompressed" (AVI 1.0 §"AVI Index Entries"); a stream with no such
+/// frame at all could never be decoded, so an index like that states
+/// that its writer did not maintain the bit (seen on intra-only codecs
+/// and on audio), not that the stream has no entry point. Reading it
+/// literally leaves a player waiting for a key frame that never comes.
+fn all_key_streams(
+    streams: &[StreamInfo],
+    idx_table: &[IdxEntry],
+    std_indexes: &[StdIndex],
+) -> Vec<bool> {
+    let n = streams.len();
+    // (has a non-empty frame entry, has a key entry)
+    let mut seen = vec![(false, false); n];
+    for e in idx_table {
+        let s = e.stream as usize;
+        if s < n && e.data && e.size != 0 {
+            seen[s].0 = true;
+            seen[s].1 |= (e.flags & AVIIF_KEYFRAME) != 0;
+        }
+    }
+    for ix in std_indexes {
+        let Some(s) = parse_stream_index(&ix.chunk_id).map(|s| s as usize) else {
+            continue;
+        };
+        if s >= n {
+            continue;
+        }
+        for e in &ix.entries {
+            if e.dw_size != 0 {
+                seen[s].0 = true;
+                seen[s].1 |= e.is_keyframe;
+            }
+        }
+    }
+    streams
+        .iter()
+        .zip(seen)
+        .map(|(st, (any, key))| is_all_key_stream(st) || (any && !key))
+        .collect()
 }
 
 /// How a stream's packets advance its timestamp, as FFmpeg's avidec
@@ -12501,12 +12836,14 @@ impl AviDemuxer {
     fn next_mpa_frame(&mut self, eof: bool) -> Option<Packet> {
         let idx = self.mpa_ready?;
         let tick = self.ticks[idx];
+        let start = self.start_ticks(idx as u32);
         let split = self.mpa.get_mut(idx)?.as_mut()?;
         let Some((data, at)) = split.frame(eof) else {
             self.mpa_ready = None;
             return None;
         };
-        let pts = (!split.timed).then(|| (at / u64::from(tick.bytes())) as i64);
+        let pts = (!split.timed)
+            .then(|| ((at / u64::from(tick.bytes())) as i64).saturating_add(start));
         split.timed = true;
         let mut pkt = Packet::new(idx as u32, self.streams[idx].time_base, data);
         pkt.pts = pts;

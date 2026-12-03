@@ -7,8 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- `next_packet` allocates a chunk body at its size in one step (the
+  body is known to end inside the file) instead of growing from
+  64 KiB by doubling. On a 1.33 GiB file of 6.2 MB raw frames: full
+  walk 254 ms → 54.6 ms (5.2 → 24.4 GiB/s), 1000 seeks + read 1059 →
+  248 ms, peak RSS 416 MB → 8.6 MB; 246 MiB of 30 kB MJPEG frames:
+  55.9 → 23.2 ms. Output unchanged.
+- Demuxer and muxer do their own block I/O: a position-tracking
+  64 KiB buffer sits between the chunk walk / chunk writer and the
+  caller's `ReadSeek` / `WriteSeek`. A chunk is an 8-byte header, a
+  body and a pad byte, and both sides ask for the stream position per
+  chunk — three to four system calls per packet on a plain
+  `std::fs::File`. Position queries are now free, seeks are deferred
+  until a transfer needs the device elsewhere, and bodies of 8 KiB or
+  more still go straight to / from the caller's memory (the muxer
+  sends header and body in one gathered write). On a 400 000 chunk
+  file through an unbuffered `File`: mux 1.47 s → 17.7 ms, packet walk
+  571 ms → 13.8 ms, OpenDML `open()` (which scans `movi` for `ix##`)
+  288 ms → 9.2 ms. The muxer flushes at the end of `write_header` and
+  `write_trailer` (and on drop); output bytes are unchanged. Cost: an
+  in-memory source / sink with 0.5–8 KiB packets pays one extra copy
+  (22 → 12 GiB/s on the 2 KiB-packet bench fixture).
+- The per-chunk keyframe lookup of `next_packet` is a sorted offset
+  table with a cursor instead of a hash map: the walk asks in index
+  order, so a lookup is a cursor step rather than a hash and a cache
+  miss. In memory, 400 000 small chunks: walk 52 ms → 14 ms
+  (7.6 M → 28 M packets/s), AVI 1.0 `open()` 7.3 ms → 4.7 ms; 8 bytes
+  of table per indexed chunk instead of a hash bucket.
+
 ### Added
 
+- 8-bit indexed DIBs are `rawvideo` / `Pal8` (packed top-down index
+  rows, color table as `extradata`) in both directions; they were a
+  stream labelled `rgb24` holding padded bottom-up index rows.
+- `Muxer::set_metadata` / `carries_metadata_key`: the keys the
+  demuxer's `metadata()` reports for `LIST INFO`, `IDIT` and `ISMP`
+  are written, so text metadata survives a remux through the trait.
+- `tests/blackbox_matrix.rs`: 298 files from an outside muxer read
+  against a from-the-spec model and an outside reader, 1104 remuxes
+  compared by the outside reader (skips without the tools).
+- A frame-per-chunk audio stream read from a file gets its gaps (empty
+  `##wb` chunks) written back, like dropped video frames.
+- `examples/avi_tool.rs`: `dump` (streams, metadata, one line per
+  packet with its CRC-32 — the listing a black-box prober prints),
+  `remux` (AVI 1.0 / OpenDML / compact index), `seek`, `raw`.
+
+- `AviMuxer::flush()` — hand everything written so far to the output
+  (the muxer now holds up to one 64 KiB block of recent chunks between
+  `write_header` and `write_trailer`).
+- Bench groups `large_index/…` and `file_io/…` (400 000 small chunks,
+  in memory and through `std::fs::File`).
 - All-field `new(..)` constructors for the demuxer's validator and
   index records (`BlockAlignViolation`, `PaletteChangeFlagViolation`,
   `SuperIndexDurationViolation`, `StdIndexBaseOffsetViolation`,
@@ -24,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `00__` chunks matched no stream).
 
 ### Changed
+
+- `open` / `open_avi` no longer refuse a file over the audio
+  `(wFormatTag, dwSampleSize)` pairing; `open_avi_strict` does, and
+  `AviDemuxer::audio_sample_size_mismatches` reports it. `open_avi_lenient`
+  is now the same as `open_avi`.
+- Demuxed packets carry `duration`: the `dwScale / dwRate` ticks their
+  chunk spans (one for a frame-per-chunk stream, `size / dwSampleSize`
+  otherwise).
 
 - API hygiene: `#[non_exhaustive]` on the `muxer::RiffSegmentLimit` enum
   and on the records `muxer::AviMuxOptions`, `muxer::VprpConfig` (build
@@ -62,6 +120,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flagged corrupt, as FFmpeg's `av_get_packet` returns a short read (it
   was dropped, one frame short of FFmpeg on cut-off files such as FATE's
   vp5/potter512-400-partial.avi).
+- Headers built from stream parameters: a compressed audio stream
+  whose parameters named a sample format (AAC, FLAC, AC-3, WMA, even
+  A-law with a 16-bit output format) was written with a PCM header;
+  frame-per-chunk audio was stamped `nBlockAlign` 1, which readers
+  that count a chunk as `size / nBlockAlign` ticks play one tick per
+  byte — it is now the largest chunk. 64-bit integer PCM read as
+  `pcm_s16le`; it is `pcm_s64le`.
+- Remuxing a file this crate did not write lost most of its stream
+  headers: 51 of 322 outside files survived a demux → mux round trip
+  as the outside reader saw them. `WAVE_FORMAT_EXTENSIBLE` streams
+  were refused by the muxer; compressed audio came out with
+  `nBlockAlign` 1, `wBitsPerSample` 0 and a `dwScale / dwRate` guessed
+  from the first packets (MS-ADPCM undecodable, MP3 / AC-3 / DTS on
+  the wrong clock); any non-PCM stream whose header stated a sample
+  depth was rewritten as PCM; FourCCs were upper-cased; `vprp`
+  (aspect ratio), `strn`, palettes of indexed DIBs, bottom-up row
+  order and the `LIST INFO` text were dropped. The demuxer now records
+  each stream's header chunks (`avi.strh` / `avi.strf` / `avi.strd` /
+  `avi.strn` / `avi.vprp` in `CodecParameters::options`) and the muxer
+  writes them back while they still describe the stream; 1100 of 1100
+  remuxes (four writer modes) now match.
+- `WAVE_FORMAT_EXTENSIBLE` audio: the codec is the format tag the
+  SubFormat GUID wraps, resolved through the registry like a plain
+  tag (extensible AAC was `avi:guid_…`); `extradata` is the codec
+  configuration after the 22-byte extension, not the extension; PCM is
+  framed by its container size (24 valid bits in a 32-bit container
+  was labelled `pcm_s24le` over 4-byte samples); a header too short
+  for the extension no longer fails `open()`.
+- `strh.dwStart` was read but ignored: `StreamInfo::start_time` is now
+  the stream's start and its packet timestamps (and seeks) are offset
+  by it.
+- A `dwLength` / `dwTotalFrames` placeholder left by a writer that
+  could not seek back (0x40000000 frames in a piped file) was reported
+  as the stream length; a count the file has no room for is now
+  unknown.
+- The last chunk of a file cut short was dropped; what is there of it
+  is now returned with `flags.corrupt` set.
+- A file that marks none of a stream's frames key in its index no
+  longer reads as a stream with no entry point: an index like that
+  (seen on intra-only codecs and on audio) states that its writer did
+  not maintain `AVIIF_KEYFRAME`, so every frame of that stream is a key
+  frame — packets, `packet_is_keyframe` and seeks. Before, a player
+  waited for a key frame that never came. One flagged frame is enough
+  for the index to be taken at its word.
+- Block-framed compressed audio written with `dwSampleSize` =
+  `nBlockAlign` — what AVI 1.0 §AVISTREAMHEADER asks of audio streams,
+  and how WMA is written — failed `open()` with "VBR codec requires
+  strh.dwSampleSize == 0". Found by the black-box matrix.
+
+- Side-band chunks (`##pc` palette changes, `##tx` text on a non-text
+  stream) no longer count as frames in any index walk. Their `idx1`
+  entries used to advance the per-stream clock and occupy a slot in the
+  keyframe table, so `packet_is_keyframe` /
+  `keyframe_indexed_packet_count` drifted from the packets `next_packet`
+  returns, a seek could land on a side-band chunk, and packets read
+  after a seek carried timestamps advanced by one tick per side-band
+  chunk passed. `palette_change_packet_positions` likewise counts only
+  returned packets (zero-length frame slots and side-band text are not
+  packets). Found by the `mux_roundtrip` fuzz target.
+- The muxer no longer enters side-band chunks in the stream's `ix##`
+  standard index, which lists frames only ("Palette changes should not
+  appear in the same Index List as ##dc chunks", OpenDML "Index
+  Locations in RIFF File"), and flags their `idx1` entries
+  `AVIIF_NO_TIME` ("should be set for palette changes", AVI 1.0
+  §AVIOLDINDEX). The demuxer still reads files written the old way
+  correctly where `idx1` identifies the side-band chunks.
+- Hostile-index hardening (audit; each with a regression test in
+  `tests/fuzz_regressions.rs`):
+  - the per-chunk keyframe map hashed file offsets with a bare
+    multiply, whose bucket bits depend on the key's low bits only; an
+    index whose offsets agree in those bits made `open()` quadratic
+    (154 s for a 2 MiB file, now 0.13 s). The map is now a sorted
+    offset table, which has no bucket structure to degrade;
+  - an `idx1` whose `##pc` / `##tx` entries all name one large region
+    had it buffered once per entry (1 GiB from a 326 KiB file); the
+    side-band bodies kept at `open()` are now capped at the file size;
+  - super-index target validation and the `qwBaseOffset`-in-`movi`
+    checks scanned a whole table per item (5.6 s for a 2 MiB file with
+    20 000 `RIFF AVIX` segments, now 0.09 s): hashed / binary-searched;
+    per-stream index walks stop at the 256 streams a chunk id can name;
+  - `rawvideo` row unpacking multiplied the header's width × height
+    unchecked; a product past the address space now leaves the frame
+    as read instead of wrapping.
+  - an uncompressed stream stating `biWidth` 0 and a `biHeight` in the
+    hundreds of millions made the bottom-up row unpacker loop over
+    that many empty rows for every packet (15 s for a 431-byte file;
+    found by the `demux` target once the corpus had raw-DIB seeds). A
+    picture with no columns or rows has no row layout.
+- `palette_change_count` / `text_chunk_count` and the buffered bodies
+  no longer double when the packets are read (the `movi` walk re-counted
+  what the `idx1` scan had already recorded) nor grow on every re-read
+  after a seek. Each side-band chunk is recorded once; chunks `idx1`
+  does not list (`RIFF AVIX` segments) are still picked up by the walk,
+  bodies included.
+- Fuzz: the `mux_roundtrip` oracle expected zero-length video packets
+  back; since 0.0.11 they are frame-time slots, not packets, which is
+  what turned the scheduled run red. The oracle now checks that every
+  returned video packet carries the frame slot it was written at and
+  that `packet_is_keyframe` follows the returned packets.
 
 ## [0.0.11](https://github.com/OxideAV/oxideav-avi/compare/v0.0.10...v0.0.11) - 2026-11-07
 

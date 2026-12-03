@@ -62,7 +62,7 @@ oxideav-avi = "0.0"
 | OpenDML 2.0 `AVIMETAINDEX` `bIndexType` typed code (spec §"Index Structures" `// bIndexType codes`) | yes (`super_index_index_type(stream) -> Option<AviIndexType>` decodes the `indx`'s declared `bIndexType` byte into the typed `AviIndexType` enum — `OfIndexes` (`0x00`, the canonical `strl` super-index of indexes) / `OfChunks` (`0x01`, the per-segment `ix##` standard index) / `IsData` (`0x80`, inline-data index) + `Other(u8)` for any other byte, each with `from_raw` / `to_raw` / `label` const methods; per the spec's `// bIndexType codes` block a `strl`-level `indx` must be `AVI_INDEX_OF_INDEXES`, so the accessor surfaces the value even for a *present-but-mislabelled* super-index — `parse_indx` folds a non-`OF_INDEXES` `indx` to an entry-less slot so it never reaches seek, but the declared (wrong) type is retained so the accessor can report the mislabelling that caused the fold; gates on an internal `present` flag rather than `entries.is_empty()` so the entry-less mislabelled case is still reported while a stream with no `indx` at all still reads `None`; `std_index_index_types(stream) -> Vec<AviIndexType>` is the per-segment `ix##` companion — one decoded type per standard-index chunk in file order, index-aligned with `std_index_base_offsets` / `std_index_chunk_ids` (always `OfChunks` for a conforming file since `parse_ix_chunk` rejects any other `bIndexType`); a divergence-only `avi:indx.<n>.index_type` metadata key emits the decoded **label** (`of_chunks` / `is_data`) only when the super-index `bIndexType` ≠ the canonical `OF_INDEXES`, the canonical value omitted so absence stays observable per the round-312/304/197 "default == absent" convention, and an unrecognised `Other(_)` byte has no label so its key is suppressed while the typed accessor still returns the verbatim value; note `0x01` is shared by the `OfChunks` `bIndexType` and the `AVI_INDEX_2FIELD` `bIndexSubType` — they live in different header bytes, so this stays distinct from `super_index_sub_type` / `std_index_sub_types`; sits alongside the existing super-index `wLongsPerEntry` / `bIndexSubType` / `dwChunkId` surfaces) | yes (the muxer always stamps the canonical `AVI_INDEX_OF_INDEXES` on every `indx` super-index and `AVI_INDEX_OF_CHUNKS` on every `ix##`; round-trips verbatim through the demuxer surface, and the divergence-only metadata key is suppressed for the canonical values) |
 | OpenDML 2.0 `AVIMETAINDEX` reserved-field diagnostics (spec §"Index Structures") | yes (`super_index_reserved(stream) -> Option<[u32; 3]>` surfaces the AVISUPERINDEX `dwReserved[3]` array — the 3 DWORDs after `dwChunkId`, *"meaning differs for each index type/subtype. 0 if unused"* — only when at least one DWORD is non-zero, with a comma-joined `0x`-hex `avi:indx.<n>.reserved` metadata key; `std_index_reserved(stream) -> Vec<(usize, u32)>` surfaces each `ix##` AVISTDINDEX `dwReserved3` — the DWORD after `qwBaseOffset`, *"must be 0"* — as a `(segment_index, value)` pair when non-zero, in file order; a conforming file (this crate's muxer included) writes both reserved areas all-zero so the accessors read `None` / empty and no metadata key emits, surfacing only a non-conformant / writer-private use of the reserved space — mirroring the file-global `avih.dwReserved[4]` (`avih_reserved` / `avi:reserved`) "surface only the non-conformant case" shape; the super-index accessor gates on the internal `present` flag so a mislabelled entry-less `indx`'s reserved bytes still surface) | n/a (the muxer always stamps both reserved areas zero) |
 | VBR audio framing via `Packet.duration`          | n/a   | yes (drives `strh.dwLength` for non-PCM) |
-| Raw `WAVEFORMATEX.nBlockAlign` + VBR/CBR classification (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_block_align(stream) -> Option<u16>` surfaces the raw `nBlockAlign` for **any** audio stream — the byte size of one sample block the per-stream audio time base is expressed against, per the spec *"this rate corresponds to the time needed to play nBlockAlign bytes of audio"* — with the `0` "unspecified" stamp mapped to `None`; distinct from `cbr_audio_block_alignment_violations` which only consults CBR streams with `nBlockAlign > 1`, so this also exposes a VBR stream's advisory `nBlockAlign` (typically `1`); `audio_is_vbr(stream) -> Option<bool>` classifies the stream from its `wFormatTag` — `Some(true)` for a documented VBR codec (MPEG / MP3 / AAC / AC-3 / DTS / WMA / Opus, `dwSampleSize == 0`), `Some(false)` for a documented CBR codec (PCM / A-law / µ-law / IMA-ADPCM, fixed `nBlockAlign`), `None` for non-audio or an unconstrained tag; this is the classification behind the `open()`-time C2 sample-size invariant, so a caller can decide whether to treat `nBlockAlign` as a hard framing constraint (CBR) or a hint (VBR)) | n/a |
+| Raw `WAVEFORMATEX.nBlockAlign` + VBR/CBR classification (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_block_align(stream) -> Option<u16>` surfaces the raw `nBlockAlign` for **any** audio stream — the byte size of one sample block the per-stream audio time base is expressed against, per the spec *"this rate corresponds to the time needed to play nBlockAlign bytes of audio"* — with the `0` "unspecified" stamp mapped to `None`; distinct from `cbr_audio_block_alignment_violations` which only consults CBR streams with `nBlockAlign > 1`, so this also exposes a VBR stream's advisory `nBlockAlign` (typically `1`); `audio_is_vbr(stream) -> Option<bool>` classifies the stream from its `wFormatTag` — `Some(true)` for a documented VBR codec (MPEG / MP3 / AAC / AC-3 / DTS / WMA / Opus, `dwSampleSize == 0`), `Some(false)` for a documented CBR codec (PCM / A-law / µ-law / IMA-ADPCM, fixed `nBlockAlign`), `None` for non-audio or an unconstrained tag; this is the classification behind `audio_sample_size_mismatches()` and the `open_avi_strict` refusal — a normal `open` accepts any pairing — so a caller can decide whether to treat `nBlockAlign` as a hard framing constraint (CBR) or a hint (VBR)) | n/a |
 | OpenDML-driven seeking (`ix##` std-index)        | yes (no-idx1 fallback + explicit `seek_to_keyframe_strict_via_std_index` returning `KeyframeSeekResult`) | n/a |
 | Idx1Flags-aware non-`AVIIF_NO_TIME` keyframe seek | yes (`seek_to_first_video_keyframe_after` skips palette/text/data side-band entries that carry `AVIIF_NO_TIME`) | n/a |
 | Per-stream `dwMaxBytesPerSec` cap                | n/a   | yes (`AviMuxOptions::with_per_stream_max_bytes_per_sec` + `AviMuxer::over_budget_streams` + `with_strict_per_stream_budget` for hard `write_trailer` error) |
@@ -81,7 +81,7 @@ oxideav-avi = "0.0"
 | `BI_BITFIELDS` color masks (16/32-bpp RGB) | yes (`stream_bitfields_masks` accessor + `avi:vids.<n>.bitfields = "r=...,g=...,b=..."` metadata) | n/a |
 | `BITMAPINFOHEADER` scalar fields — `biSizeImage` / `biXPelsPerMeter` / `biYPelsPerMeter` / `biClrUsed` / `biClrImportant` / `biPlanes` (VfW `wingdi.h` §"BITMAPINFOHEADER") | yes (`stream_size_image()` / `stream_pixels_per_meter() -> Option<(i32,i32)>` / `stream_clr_used()` / `stream_clr_important()` / `stream_planes()` accessors + divergence-only `avi:vids.<n>.{size_image,x_pels_per_meter,y_pels_per_meter,clr_used,clr_important,planes}` metadata; each folds its documented "absent" sentinel to `None` — `biSizeImage` `0` "may be zero for `BI_RGB`", the `biX/YPelsPerMeter` all-zero pair, `biClrUsed` `0` "max-for-`biBitCount`", `biClrImportant` `0` "all important"; `biPlanes` has no absent value so a value other than the mandated `1` stays observable; `biClrUsed` is the raw declared count, distinct from the `stream_palette` slice length) | yes (`AviMuxOptions::with_size_image` / `with_pixels_per_meter(x,y)` / `with_clr_important` / `with_bmih_planes` patch the named field verbatim into the 40-byte fixed header after the default strf is built, never perturbing `biWidth`/`biHeight`/`biCompression`/extradata/color table; the four accumulate into one override per stream, last call per field wins; `biClrUsed` stays owned by `with_indexed_video`) |
 | Raw `WAVEFORMATEX.nAvgBytesPerSec` + `wBitsPerSample` (RFC 2361 §"WAVEFORMATEX") | yes (`stream_avg_bytes_per_sec() -> Option<u32>` + `stream_bits_per_sample() -> Option<u16>` surfaced for ANY audio stream (legacy or extensible) + divergence-only `avi:auds.<n>.{avg_bytes_per_sec,bits_per_sample}` metadata; `0` "unspecified" / "not applicable" folds to `None`; `nAvgBytesPerSec` is distinct from the derived `CodecParameters::bit_rate` (= ×8), `wBitsPerSample` is the *container* depth for an extensible stream — the smaller actual precision is on `stream_valid_bits_per_sample`) | yes (`AviMuxOptions::with_avg_bytes_per_sec(stream, n)` stamps the value verbatim at WAVEFORMATEX offset 8, replacing the computed `nSamplesPerSec × nBlockAlign`; only the nominal-rate DWORD is overridable — `wBitsPerSample`/`nBlockAlign` stay codec-owned so byte-stream framing + the CBR sample-size invariant are intact) |
-| `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) — 22-byte `cbSize` extension | yes (`stream_audio_strf` / `stream_channel_mask` / `stream_valid_bits_per_sample` / `stream_subformat` accessors + `avi:auds.<n>.{channel_mask,valid_bits_per_sample,subformat,subformat_wformat_tag}` metadata; depth-aware codec-id resolution for the 7 documented `KSDATAFORMAT_SUBTYPE_*` GUIDs, incl. `pcm_s24le` for 24-in-32 container PCM; typed `dwChannelMask` surface: `stream_channel_mask_typed(stream) -> Option<ChannelMask>` + `stream_channel_layout(stream) -> Option<ChannelLayout>` named-layout recognition for the 7 docs-table standard layouts (Mono / Stereo / 2.1 / Quad / 5.1 (Microsoft back, mask `0x0000_003F`) / 5.1 (DVD-style side, mask `0x0000_060F`) / 7.1, mask `0x0000_063F`), `ChannelMask::iter_speakers` walking the 18 documented `SPEAKER_*` bits in lowest-set-bit-first PCM byte-stream channel order with `Speaker::abbrev()` docs-table labels, `ChannelMask::reserved_bits` isolating bits in the Microsoft `SPEAKER_RESERVED` gap (`0x0004_0000..=0x4000_0000`), plus `SPEAKER_ALL` (`0x8000_0000`) catch-all surfaced separately; emits `avi:auds.<n>.channel_speakers` (comma-joined abbreviations in PCM byte-stream order, e.g. `"FL,FR,FC,LFE,BL,BR"`) for any non-empty mask + `avi:auds.<n>.channel_layout` (named-layout label, e.g. `"stereo"` / `"5.1(back)"` / `"5.1(side)"` / `"7.1"`) only when the mask matches one of the 7 named layouts so absence of a key stays observable) | yes (`AviMuxOptions::with_extensible_audio(stream, channel_mask, valid_bps, subformat_guid)`) |
+| `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) — 22-byte `cbSize` extension | yes (`stream_audio_strf` / `stream_channel_mask` / `stream_valid_bits_per_sample` / `stream_subformat` accessors + `avi:auds.<n>.{channel_mask,valid_bits_per_sample,subformat,subformat_wformat_tag}` metadata; depth-aware codec-id resolution for the 7 documented `KSDATAFORMAT_SUBTYPE_*` GUIDs, by container size — 24 valid bits in a 32-bit container is `pcm_s32le`; `params.tag` is the format tag the SubFormat GUID wraps and `extradata` the bytes after the 22-byte extension; typed `dwChannelMask` surface: `stream_channel_mask_typed(stream) -> Option<ChannelMask>` + `stream_channel_layout(stream) -> Option<ChannelLayout>` named-layout recognition for the 7 docs-table standard layouts (Mono / Stereo / 2.1 / Quad / 5.1 (Microsoft back, mask `0x0000_003F`) / 5.1 (DVD-style side, mask `0x0000_060F`) / 7.1, mask `0x0000_063F`), `ChannelMask::iter_speakers` walking the 18 documented `SPEAKER_*` bits in lowest-set-bit-first PCM byte-stream channel order with `Speaker::abbrev()` docs-table labels, `ChannelMask::reserved_bits` isolating bits in the Microsoft `SPEAKER_RESERVED` gap (`0x0004_0000..=0x4000_0000`), plus `SPEAKER_ALL` (`0x8000_0000`) catch-all surfaced separately; emits `avi:auds.<n>.channel_speakers` (comma-joined abbreviations in PCM byte-stream order, e.g. `"FL,FR,FC,LFE,BL,BR"`) for any non-empty mask + `avi:auds.<n>.channel_layout` (named-layout label, e.g. `"stereo"` / `"5.1(back)"` / `"5.1(side)"` / `"7.1"`) only when the mask matches one of the 7 named layouts so absence of a key stays observable) | yes (`AviMuxOptions::with_extensible_audio(stream, channel_mask, valid_bps, subformat_guid)`) |
 | Per-stream `strn` name chunk (AVI 1.0 §"AVI Stream Headers") | yes (`stream_name(stream_index)` accessor + `avi:strn.<n>` metadata; UTF-8-lossy decode; multi-trailing-NUL tolerated; empty-payload `strn` parses as `None` so absence stays distinguishable) | yes (`AviMuxOptions::with_stream_name(stream_index, name)` — last builder call per index wins; NUL terminator added) |
 | `IDIT` digitization-date chunk (RIFF *Hdrl Tags* `DateTimeOriginal`) | yes (`digitization_date()` accessor + `avi:idit` metadata; direct child of `LIST hdrl`; trailing NUL/whitespace stripped, UTF-8-lossy; format-agnostic — `asctime` and ISO-8601 both round-trip verbatim; empty/all-whitespace body parses as `None` so absence stays observable) | yes (`AviMuxOptions::with_digitization_date(date)` — last builder call wins; NUL terminator added) |
 | `ISMP` SMPTE-timecode chunk (RIFF *Hdrl Tags* `TimeCode`) | yes (`smpte_timecode()` accessor + `avi:ismp` metadata; direct child of `LIST hdrl`, sibling of `IDIT`; trailing NUL/whitespace stripped, UTF-8-lossy; format-agnostic — non-drop-frame `"HH:MM:SS:FF"`, drop-frame `"HH:MM:SS;FF"` and fractional forms all round-trip verbatim; empty/all-whitespace body parses as `None` so absence stays observable) | yes (`AviMuxOptions::with_smpte_timecode(tc)` — last builder call wins; NUL terminator added) |
@@ -93,11 +93,11 @@ oxideav-avi = "0.0"
 | File-global `avih.dwInitialFrames` interleave skew (AVI 1.0 §"AVIMAINHEADER") | yes (`initial_frames() -> Option<u32>` accessor returning the raw 32-bit value from byte offset 16 of the 56-byte AVIMAINHEADER body, i.e. byte 24 of the `avih` chunk + `avi:initial_frames` metadata; the `0` "noninterleaved file" writer default — per AVI 1.0 §"AVIMAINHEADER" line 200: *"Noninterleaved files should specify zero. If creating interleaved files, specify the number of frames in the file prior to the initial frame of the AVI sequence."* — parses as `None` so an unspecified skew stays observable; file-global counterpart of the per-stream `strh.dwInitialFrames` DWORD — the two are spec-independent and round-trip without bleeding into each other) | yes (`AviMuxOptions::with_initial_frames(n)` — last builder call wins; writes the supplied 32-bit value verbatim at body offset 16, no rate-conversion and no validation against any per-stream `dwLength`; an explicit `0` is equivalent to omitting the override) |
 | Per-stream `strh.dwQuality` quality indicator (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_quality(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 40 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.quality` metadata; the documented `-1` (`0xFFFF_FFFF` u32) "use default driver quality" sentinel — per AVI 1.0 §"AVISTREAMHEADER" line 246: *"Indicator of the quality of the data in the stream. Quality is represented as a number between 0 and 10,000. ... If set to -1, drivers use the default quality value."* — parses as `None` so an unspecified quality reads the same as an absent one, mirroring the "default == absent" convention; values in the documented `[0, 10_000]` range surface verbatim and `0` is *not* treated as default; out-of-range writers round-trip exactly — the demuxer does not clamp or normalise) | yes (`AviMuxOptions::with_stream_quality(stream_index, q)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 40, no clamp to the documented `[0, 10_000]` range; an explicit `0xFFFF_FFFF` is equivalent to omitting the override) |
 | Per-stream `strh.wPriority` selection-hint DWORD (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_priority(stream_index) -> Option<u16>` accessor returning the raw 16-bit value from byte offset 12 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.priority` metadata; the `0` legacy writer default — per AVI 1.0 §"AVISTREAMHEADER" Appendix B line 238: *"Priority of a stream type. For example, in a file with multiple audio streams, the one with the highest priority might be the default stream."* — parses as `None` so an unspecified priority reads the same as an absent one, mirroring the "default == absent" convention; the spec describes a per-`fccType` selection hint, not a sortable global priority, so the demuxer surfaces the raw u16 verbatim and pins no value range or tie-break rule) | yes (`AviMuxOptions::with_stream_priority(stream_index, priority)` — last builder call per index wins; writes the supplied 16-bit value verbatim at byte offset 12, no validation; an explicit `0` is equivalent to omitting the override) |
-| Per-stream `strh.dwStart` starting-time DWORD (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_start(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 28 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.start` metadata; the `0` legacy writer default — per AVI 1.0 §"AVISTREAMHEADER" `dwStart` row line 243: *"Starting time for this stream. The units are defined by the dwRate and dwScale members in the main file header. Usually, this is zero, but it can specify a delay time for a stream that does not start concurrently with the file."* — parses as `None` so an unspecified start reads the same as an absent one, mirroring the "default == absent" convention; the unit is the stream's own `(dwRate / dwScale)` tick and the demuxer surfaces the raw u32 verbatim with no rate-conversion) | yes (`AviMuxOptions::with_stream_start(stream_index, start)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 28, no validation against the per-stream `dwLength`; an explicit `0` is equivalent to omitting the override) |
+| Per-stream `strh.dwStart` starting-time DWORD (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_start(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 28 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.start` metadata; the `0` legacy writer default — per AVI 1.0 §"AVISTREAMHEADER" `dwStart` row line 243: *"Starting time for this stream. The units are defined by the dwRate and dwScale members in the main file header. Usually, this is zero, but it can specify a delay time for a stream that does not start concurrently with the file."* — parses as `None` so an unspecified start reads the same as an absent one, mirroring the "default == absent" convention; the unit is the stream's own `(dwRate / dwScale)` tick and the demuxer surfaces the raw u32 verbatim with no rate-conversion; `StreamInfo::start_time` is the same value and every packet timestamp of the stream is offset by it, `seek_to` taking and returning the offset timestamps) | yes (`AviMuxOptions::with_stream_start(stream_index, start)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 28, no validation against the per-stream `dwLength`; an explicit `0` is equivalent to omitting the override) |
 | Per-stream `strh.fccType` stream-type FourCC (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_fcc_type(stream_index) -> Option<[u8; 4]>` accessor returning the raw 4 bytes from byte offset 0 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.fcc_type` metadata; the all-zero `\0\0\0\0` writer-skips-it sentinel — per AVI 1.0 §"AVISTREAMHEADER" Appendix B `fccType` row line 235 + the `fcc` row line 234: *"A FOURCC code that specifies the type of data contained in the stream. The following standard AVI values are defined: `auds` (audio stream), `mids` (MIDI stream), `txts` (text stream), `vids` (video stream)."* — parses as `None` so an unspecified type reads the same as an absent one, mirroring the "default == absent" convention; metadata-string form renders as the printable four-character ASCII when every byte is in the `0x20..=0x7e` range (so `vids` / `auds` / `mids` / `txts` round-trip legibly) and as a lower-case `0xHHHHHHHH` hex form otherwise; non-standard FOURCCs outside the spec's documented `{auds, mids, txts, vids}` set (e.g. the legacy `iavs` interleaved DV stream FOURCC) surface verbatim — the spec phrases the standard values as illustrative rather than exhaustive, and the demuxer does NOT validate membership in the standard set; the field is the on-disk source of truth for the demuxer's media-kind routing inside `build_stream`, but this raw-FOURCC surface keeps the bytes observable verbatim for round-trip parity, independent of the typed `StreamInfo::params.media_type` exposed via `Demuxer::streams`) | yes (`AviMuxOptions::with_stream_fcc_type(stream_index, fcc_type)` — last builder call per index wins; writes the supplied 4 bytes verbatim at byte offset 0 of the strh, replacing the packaging-derived default (`vids` for video streams, `auds` for audio streams, per `packaging::StrfEntry::strh_type`); the override does NOT alter the muxer's media-kind routing (which is driven by the framework's `StreamInfo::params.media_type`, not the on-disk strh `fccType`), does NOT touch any sibling strh DWORD, and is NOT cross-validated against the encoder's chosen media kind, so stamping `txts` on a stream that's actually carrying PCM audio is internally inconsistent on purpose; an explicit `[0, 0, 0, 0]` stamps the all-zero sentinel — the demuxer maps that back to `None`) |
 | Per-stream `strh.fccHandler` driver-handler FourCC (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_handler(stream_index) -> Option<[u8; 4]>` accessor returning the raw 4 bytes from byte offset 4 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.handler` metadata; the all-zero `\0\0\0\0` writer default — per AVI 1.0 §"AVISTREAMHEADER" Appendix B `fccHandler` row line 236: *"An optional FOURCC that identifies a specific data handler. The data handler is the preferred handler for the stream. For audio and video streams, this specifies the codec for decoding the stream."* — parses as `None` so an unspecified hint reads the same as an absent one, mirroring the "default == absent" convention; metadata-string form renders as the printable four-character ASCII when every byte is in the `0x20..=0x7e` range and as a lower-case `0xHHHHHHHH` hex form otherwise; the field is logically distinct from `BITMAPINFOHEADER.biCompression` (video) and `WAVEFORMATEX.wFormatTag` (audio) — writers typically mirror `biCompression` into `fccHandler` on video streams but the spec does not require the two to match, and audio writers almost always leave it zero) | yes (`AviMuxOptions::with_stream_handler(stream_index, fourcc)` — last builder call per index wins; writes the supplied 4 bytes verbatim at byte offset 4, no printability validation; packaging defaults remain — video streams mirror `BITMAPINFOHEADER.biCompression`, audio streams default to all-zero — so an explicit `[0, 0, 0, 0]` is equivalent to omitting the override for audio but explicitly clears the `biCompression`-mirror default on video) |
 | Per-stream `strh.dwSuggestedBufferSize` read-ahead hint (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_suggested_buffer_size(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 36 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.suggested_buffer_size` metadata; the spec-documented `0` "do not know the correct buffer size" sentinel — per AVI 1.0 §"AVISTREAMHEADER" `dwSuggestedBufferSize` row line 245: *"How large a buffer should be used to read this stream. Typically, this contains a value corresponding to the largest chunk present in the stream. Using the correct buffer size makes playback more efficient. Use zero if you do not know the correct buffer size."* — parses as `None` so an unspecified hint reads the same as an absent one, mirroring the "default == absent" convention; the per-stream strh value is spec-independent from the file-global `avih.dwSuggestedBufferSize` already surfaced via `avih_suggested_buffer_size()` — the avih flavour is meant to cover the largest chunk across every stream, the strh flavour is a per-stream upper bound; the demuxer surfaces the raw u32 verbatim with no validation against the actual largest chunk seen in `movi` since over-declaration is the documented intent of the field) | yes (`AviMuxOptions::with_stream_suggested_buffer_size(stream_index, n)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 36, no validation against the actual largest chunk observed in `movi`; without an override the muxer keeps its long-standing auto-derived default of `t.max_chunk_size` patched into the strh at the end of `write_trailer`; an explicit `0` stamps the spec-documented "do not know" sentinel — the demuxer maps that back to `None`) |
-| Per-stream `strh.dwSampleSize` sample-size indicator (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_sample_size(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 44 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.sample_size` metadata; the spec-documented `0` "samples can vary in size" sentinel — per AVI 1.0 §"AVISTREAMHEADER" `dwSampleSize` row line 247: *"The size of a single sample of data. This is set to zero if the samples can vary in size. If this number is nonzero, then multiple samples of data can be grouped into a single chunk within the file. … For video streams, this number is typically zero, although it can be nonzero if all video frames are the same size. For audio streams, this number should be the same as the nBlockAlign member of the WAVEFORMATEX structure describing the audio."* — parses as `None` so an unspecified hint reads the same as an absent one, mirroring the "default == absent" convention; for audio streams the field doubles as the VBR / CBR switch the C2 invariant validates (PCM / G.711 / IMA-ADPCM require `nBlockAlign`, MP3 / AAC / MPEG require `0`); the demuxer surfaces the raw u32 verbatim with no validation against `WAVEFORMATEX.nBlockAlign` for audio nor against any observed chunk-size pattern in `movi`) | yes (`AviMuxOptions::with_stream_sample_size(stream_index, n)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 44; without an override the packaging-derived default (audio PCM / CBR: `nBlockAlign`, audio VBR: `0`, video: `0`) is preserved; the override only changes the byte stamp and does NOT alter the muxer's own `dwLength` derivation, so a caller that stamps a `dwSampleSize` incompatible with their packet stream is creating an internally-inconsistent file on purpose and will need `open_avi_lenient` to read it back) |
+| Per-stream `strh.dwSampleSize` sample-size indicator (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_sample_size(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 44 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.sample_size` metadata; the spec-documented `0` "samples can vary in size" sentinel — per AVI 1.0 §"AVISTREAMHEADER" `dwSampleSize` row line 247: *"The size of a single sample of data. This is set to zero if the samples can vary in size. If this number is nonzero, then multiple samples of data can be grouped into a single chunk within the file. … For video streams, this number is typically zero, although it can be nonzero if all video frames are the same size. For audio streams, this number should be the same as the nBlockAlign member of the WAVEFORMATEX structure describing the audio."* — parses as `None` so an unspecified hint reads the same as an absent one, mirroring the "default == absent" convention; for audio streams the field doubles as the VBR / CBR switch the C2 invariant validates (PCM / G.711 / IMA-ADPCM require `nBlockAlign`, MP3 / AAC / MPEG require `0`); the demuxer surfaces the raw u32 verbatim with no validation against `WAVEFORMATEX.nBlockAlign` for audio nor against any observed chunk-size pattern in `movi`) | yes (`AviMuxOptions::with_stream_sample_size(stream_index, n)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 44; without an override the packaging-derived default (audio PCM / CBR: `nBlockAlign`, audio VBR: `0`, video: `0`) is preserved; the override only changes the byte stamp and does NOT alter the muxer's own `dwLength` derivation, so a caller that stamps a `dwSampleSize` incompatible with their packet stream is creating an internally-inconsistent file on purpose — it still opens; `open_avi_strict` refuses it and `audio_sample_size_mismatches()` lists it) |
 | Per-stream `strh.dwLength` stream length (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_length(stream_index) -> Option<u32>` accessor returning the raw 32-bit value from byte offset 32 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.length` metadata key; the `0` "no length declared" value — per AVI 1.0 §"AVISTREAMHEADER" `dwLength` row line 244: *"Length of this stream. The units are defined by the dwRate and dwScale members of the stream's header."* — parses as `None` so an empty / unspecified stream reads the same as an absent one, mirroring the "default == absent" convention; the unit is the stream's own `(dwRate / dwScale)` tick — frames for video, samples-or-blocks for audio — and the demuxer surfaces the raw u32 verbatim with no rate-conversion; logically distinct from the `StreamInfo::duration` already exposed by `Demuxer::streams` — both are derived from this same DWORD but the framework's duration is typed as `Option<i64>` while the raw-u32 surface keeps the value observable verbatim for callers that need byte-exact round-trip semantics or comparison against a separately-emitted writer's stamp; the two values agree whenever the strh stamp fits in `i64`) | yes (`AviMuxOptions::with_stream_length(stream_index, n)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 32 at the `write_trailer` / `patch_post_counts` site, replacing the long-standing auto-derived per-stream packet / sample count (video: `packet_count`, audio PCM / CBR: running `sample_count` from the muxer's `size / sample_size` formula); the override does NOT touch `avih.dwTotalFrames` (per-stream length and the file-global total are spec-independent fields) and does NOT alter any downstream `idx1` / `ix##` / `dmlh` derivation, so a caller that stamps a `dwLength` incompatible with their actual chunk count is creating an internally-inconsistent file on purpose; an explicit `0` stamps the de-facto "no length declared" value — the demuxer maps that back to `None`) |
 | Per-stream `strh.dwFlags` (`AVISF_*` bits) (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_flags(stream_index) -> Option<u32>` raw accessor returning the 32-bit value from byte offset 8 of the 56-byte AVISTREAMHEADER + `stream_flags_typed(stream_index) -> Option<StrhFlags>` typed-decode accessor exposing the two documented `AVISF_*` bits as named `bool` fields (`disabled` for `AVISF_DISABLED` `0x0000_0001`: *"Indicates this stream should not be enabled by default."*; `video_palchanges` for `AVISF_VIDEO_PALCHANGES` `0x0001_0000`: *"Indicates this video stream contains palette changes. This flag warns the playback software that it will need to animate the palette."*; raw DWORD preserved in `StrhFlags::bits` so undocumented vendor / driver bits stay observable) + public `AVISF_DISABLED` / `AVISF_VIDEO_PALCHANGES` constants + `avi:strh.<n>.flags = "0xXXXXXXXX"` upper-case-hex metadata key; the `0` "no flags set" legacy writer default parses as `None` so an unspecified flag DWORD reads the same as an absent one, mirroring the "default == absent" convention; the demuxer does NOT mask undocumented bits — some legacy capture filters pack driver-private flags in the upper half-DWORD outside the spec's two `AVISF_*` constants, and those round-trip verbatim) | yes (`AviMuxOptions::with_stream_flags(stream_index, flags)` — last builder call per index wins; writes the supplied 32-bit value verbatim at byte offset 8 of the strh, replacing the muxer default of `0` ("no flags set"); the muxer does NOT validate against the spec's two documented bits, does NOT touch `avih.dwFlags` (the file-global `AVIF_*` flags handled independently via `with_avih_flags` / `with_avih_flag_bit`), and does NOT cross-validate against other strh fields, so stamping `AVISF_VIDEO_PALCHANGES` on an audio stream is internally inconsistent on purpose; an explicit `0` stamps the legacy "no flags set" value — the demuxer maps that back to `None`) |
 | Per-stream `(strh.dwScale, strh.dwRate)` timebase pair (AVI 1.0 §"AVISTREAMHEADER") | yes (`stream_timebase(stream_index) -> Option<(u32, u32)>` raw-DWORD accessor returning the paired 32-bit values from byte offsets 20 + 24 of the 56-byte AVISTREAMHEADER + `avi:strh.<n>.scale = "<N>"` and `avi:strh.<n>.rate = "<N>"` decimal metadata keys; per AVI 1.0 §"AVISTREAMHEADER" `dwScale` row line 241 + `dwRate` row line 242: *"Used with dwRate to specify the time scale that this stream will use. Dividing dwRate by dwScale gives the number of samples per second. For video streams, this is the frame rate. For audio streams, this rate corresponds to the time needed to play nBlockAlign bytes of audio, which for PCM audio is the just the sample rate."*; either DWORD being zero — the writer-skips-it / mathematically-undefined `rate/scale` ratio — parses as `None` so a degenerate / unspecified pair stays observable, mirroring the "default == absent" convention; the demuxer surfaces the raw u32 pair verbatim while the internal `StreamInfo::time_base` derivation still applies a `.max(1)` clamp to each DWORD for decode purposes, so the framework-level `Rational` time base and the raw-DWORD surface agree whenever both members are non-zero — the universal case in legitimate AVIs — and the `.max(1)` clamp covers truncated / zero-padded / hand-crafted edge cases) | yes (`AviMuxOptions::with_stream_timebase(stream_index, scale, rate)` — last builder call per index wins; writes the supplied pair verbatim at byte offsets 20 + 24 of the strh, replacing the packaging-derived default (video: per-stream `frame_rate.den / frame_rate.num`, audio: `1 / sample_rate`); the override does NOT alter the muxer's `(scale, rate)`-derived `dwLength` computation for audio streams (which still uses the packaging-derived `t.entry.{scale,rate}` to convert running samples into `dwLength` units), does NOT touch `avih.dwMicroSecPerFrame` (the file-global frame-rate hint, which the muxer derives independently from the first video stream's packaging pair), and does NOT cross-validate against the per-stream `dwLength` or `dwStart`, so stamping an audio sample-rate pair on a video stream is internally inconsistent on purpose; a `0` in either DWORD stamps the writer-skips-it sentinel — the demuxer maps that back to `None`) |
@@ -124,6 +124,112 @@ OpenDML-only files written by recent capture / editing tools with a
 RIFF-size ceiling set). The legacy `muxer::open` (which `Avi10`
 defaults to) refuses to grow past ~2 GiB and returns
 `Error::Unsupported`.
+
+## Tested against other software
+
+`tests/blackbox_matrix.rs` generates files with an outside muxer
+(`ffmpeg`), reads them with this crate and with an outside reader
+(`ffprobe`), then remuxes each one through this crate in four writer
+modes and has the outside reader compare the result with the original.
+It skips when the tools are not on `PATH`; nothing is committed.
+
+Current size (one run, ffmpeg 9.0): **298 foreign files** read —
+video codecs × audio codecs × PCM depths / channel counts / rates,
+DIB depths and orientations, raw FourCCs, odd picture sizes, frame
+rates, dropped frames, palette changes, several audio / video tracks,
+index reserved in the header, files written through a pipe (no index,
+no sizes), files cut short, index removed / disguised / file-absolute —
+and **1104 remuxes** compared (AVI 1.0, OpenDML, OpenDML rolled into
+20 kB `RIFF AVIX` segments, OpenDML with the compact in-`strl` index),
+a third of them also decoded by the outside decoder and compared frame
+for frame. **0 mismatches.** Three multi-RIFF files of 0.26 – 2.3 GiB
+written by the outside muxer pass the same comparison by hand
+(too big for a test), and `mpv` plays 26 of the remuxes with the same
+output it gives for the originals.
+
+Each foreign file is checked against a model of the file built in the
+test from the AVI 1.0 / OpenDML structure tables — every packet's
+payload, timestamp, duration and key flag — and against the outside
+reader's packet listing. Where those two disagree this crate follows
+the tables:
+
+- **Empty audio chunks.** A zero-length `##wb` chunk in a
+  frame-per-chunk stream is one tick of silence (the outside muxer
+  writes one where the encoder's first frames are spaced apart; its
+  `dwLength` counts it). The outside reader skips it without advancing
+  the clock; this crate advances, and writes the gap back on remux.
+- **`nBlockAlign` on frame-per-chunk audio.** With `dwSampleSize` 0
+  each chunk is one `dwScale / dwRate` tick. The outside reader divides
+  the chunk by `nBlockAlign` instead when that is not 1 (its own DTS and
+  E-AC-3 files then play 100× too slow in a second player).
+- **Vorbis** is written by the outside muxer as one packet followed
+  by empty chunks filling its duration; the rule above gives every
+  packet its place on the clock (the outside reader's own timestamps
+  for these files are off by the same division).
+- **Stream length.** `StreamInfo::duration` is `dwLength`. The outside
+  reader reports its own estimate for sample-sized audio.
+- **Key frames.** The index is taken at its word (`AVIIF_KEYFRAME`,
+  the `ix##` delta bit), except for a stream whose index flags no frame
+  at all; the outside reader reports every H.261 / H.263 frame as key.
+- **24 valid bits in a 32-bit container** is `pcm_s32le` (the wire
+  sample is the container), not `pcm_s24le`.
+
+What the matrix does **not** establish:
+
+- Codec ids for tags no codec crate claims come out as `avi:<FOURCC>` /
+  `avi:tag_xxxx` / `avi:guid_…`; the streams still remux exactly.
+- Raw YUV FourCCs (`I420`, `YUY2`, `UYVY`, `NV12`, …) and DIB depths
+  other than 8 / 16 / 24 / 32 pass through as tagged streams; this crate
+  does not turn them into `rawvideo` + a pixel format (no FourCC
+  registry among the documents).
+- Packed-B-frame MPEG-4 and DV type 1 (`iavs`) files: the outside
+  muxer writes neither.
+- The outside muxer writes HEVC, RoQ, RV10/20, QuickTime RLE and
+  still-image codecs with a zero FourCC; nobody can read those back as
+  what they are.
+- Non-zero `dwStart`: the outside muxer never writes one. Checked on
+  hand-patched files only (the outside reader offsets timestamps the
+  same way).
+- Headers built from stream parameters alone (an encoder's output,
+  or a remux with the track records removed) carry less than a recorded
+  header: run over the same 322 files that way, 288 decode to the same
+  frames in the outside decoder. The rest need a field
+  `CodecParameters` has no place for — bits per coded sample (IMA
+  ADPCM), a palette or an unusual DIB depth (`AviMuxOptions::
+  with_indexed_video` covers the first), a 32-bit `biBitCount`
+  (ProRes 4444).
+- Palette changes survive a remux only through `AviDemuxer`'s
+  accessors + `AviMuxer::write_palette_change` (as `examples/avi_tool.rs`
+  does); they are not packets.
+
+### Container track records
+
+The demuxer leaves each stream's header chunks in
+`CodecParameters::options`, as lower-case hex of the chunk body:
+
+| key | chunk |
+|---|---|
+| `avi.strh` | `AVISTREAMHEADER` |
+| `avi.strf` | `BITMAPINFO` / `WAVEFORMATEX` |
+| `avi.strd` | codec-driver data, when present |
+| `avi.strn` | stream name, when present |
+| `avi.vprp` | OpenDML video properties, when present |
+
+The muxer writes them back — `strf` byte for byte; from `strh` the
+type, handler, flags, priority, language, initial frames, `dwScale` /
+`dwRate`, `dwStart`, quality, `dwSampleSize` and `rcFrame`; `dwLength`
+and the buffer size are recounted — as long as they still describe the
+stream: same tag, picture size or channel count and sample rate, and
+`extradata`. Change any of those, or set a stream-format option on
+`AviMuxOptions`, and the headers are built from the parameters. That is
+what lets a remux keep `nBlockAlign`, `wBitsPerSample`, a FourCC's
+spelling, an extensible header's channel mask, a palette, the aspect
+ratio. Remove the keys to opt out.
+
+`Muxer::set_metadata` takes the demuxer's `metadata()`: `title`,
+`artist`, `album`, `comment`, `date`, `genre`, `copyright`, `engineer`,
+`technician`, `encoder`, `subject`, `track`, `avi:info.<FOURCC>` go to
+`LIST INFO`, `avi:idit` / `avi:ismp` to their header chunks.
 
 ## Codec mapping
 
@@ -181,6 +287,7 @@ padding is dropped; already-packed top-down frames pass through as-is):
 
 | `biCompression` / `biBitCount` | pixel format |
 |--------------------------------|--------------|
+| `BI_RGB` 8 | `Pal8` (one index byte per pixel; the color table is `extradata`) |
 | `BI_RGB` 16 | `Rgb555Le` |
 | `BI_RGB` 24 | `Bgr24` |
 | `BI_RGB` 32 | `Bgrx` (high byte unused) |
@@ -190,8 +297,11 @@ padding is dropped; already-packed top-down frames pass through as-is):
 
 The muxer writes `rawvideo` streams of those pixel formats back as a
 top-down DIB (negative `biHeight`, rows padded to the DWORD stride) or
-the `RGBA` FourCC; other pixel formats are refused at `open`. Palettised
-(1/4/8 bpp) DIBs keep the legacy path.
+the `RGBA` FourCC; other pixel formats are refused at `open`. A `Pal8`
+stream is written as an 8-bit indexed DIB with the color table taken
+from `extradata` (four bytes per entry: blue, green, red, reserved).
+1- and 4-bit indexed DIBs keep the legacy path (`rgb24` codec id, wire
+bytes untouched, `stream_palette` for the table).
 
 ### Audio wFormatTag to codec id
 
@@ -301,7 +411,12 @@ loop {
 `seek_to(stream, pts)` lands on the nearest keyframe at or before the
 target, using the `idx1` index. Files without `idx1` (streamed AVI,
 half-written recordings) return `Error::Unsupported` for seek; linear
-decode still works.
+decode still works. Each packet carries `pts` = `dts` (the chunk's
+position on the stream clock, offset by `dwStart`) and `duration` (the
+ticks the chunk spans); the last chunk of a file cut short is returned
+with what there is of it and `flags.corrupt` set. A stream length or
+frame count the file has no room for — the placeholder of a writer that
+could not seek back — is reported as unknown.
 
 ### Mux
 
@@ -379,9 +494,11 @@ the `tests/round415_golden_mux_hash.rs` FNV pins, and
 output-identical on the demuxer side, gated by the full round-trip
 suite):
 
-- `open()`: the per-chunk keyframe map is pre-sized and keyed through
-  a cheap multiplicative `u64` hasher (offsets are self-computed, not
-  attacker-chosen); the idx1 `pc`/`tx` side-band counts collect in
+- `open()`: the per-chunk keyframe map was pre-sized and keyed
+  through a cheap multiplicative `u64` hasher (round 489 replaced the
+  map with a sorted offset table — the keys are index offsets, which
+  a crafted file chooses, and that hash let it choose colliding
+  ones); the idx1 `pc`/`tx` side-band counts collect in
   one pass instead of two, and the eager side-band body walks +
   palette-position pass are skipped when the counts prove them empty;
   the pts-assignment pass hoists the per-stream block-align divisor.
@@ -401,6 +518,89 @@ suite):
 The mux and walk paths are near memcpy-bound after these passes
 (profiles show `memmove` of packet payloads dominating), so further
 wins there would need API-level zero-copy, not micro-optimization.
+
+### Round 489: block I/O and the keyframe table
+
+Two more bench groups on a file made of index, not payload —
+400 000 chunks of 16–48 bytes (two streams, ~21 MiB): `large_index/…`
+in memory and `file_io/…` through plain `std::fs::File`s in the
+system temp directory, with no buffering on the caller's side.
+
+The in-memory `Cursor` benches above could not show what a chunk
+costs on a real file: an 8-byte header, a body and a pad byte, plus a
+position query, were three to four system calls per packet. Both
+sides now go through a position-tracking block buffer (`bufio.rs`):
+position queries are free, seeks are deferred, small records move in
+blocks of up to 64 KiB, and a transfer of 8 KiB or more goes straight
+to / from the caller's memory (a large frame is not copied twice; the
+muxer sends its header and body in one gathered write). The reader's
+block starts at 4 KiB after a jump, so the `ix##` scan at `open()`
+fetches a few kilobytes per chunk header, not a block.
+
+`next_packet`'s per-chunk keyframe lookup is a sorted offset table
+with a cursor instead of a hash map (a cursor step instead of a hash
+and a cache miss; 8 bytes per indexed chunk; nothing for a crafted
+index to degrade).
+
+Means of two interleaved before / after runs (Apple Silicon, a
+machine shared with other builds — read the ratios, not the digits):
+
+| bench (400 000 chunks) | before | after | |
+|---|---|---|---|
+| `file_io/mux_avi10` | 1.47 s (0.27 M pkt/s) | 17.7 ms (22.6 M pkt/s) | 83× |
+| `file_io/mux_opendml` | 1.96 s | 16.2 ms | 121× |
+| `file_io/walk_avi10` | 571 ms (0.70 M pkt/s) | 13.8 ms (29 M pkt/s) | 41× |
+| `file_io/walk_opendml` | 710 ms | 14.8 ms | 48× |
+| `file_io/open_opendml` | 288 ms | 9.2 ms | 31× |
+| `file_io/open_avi10` | 8.2 ms | 5.5 ms | 1.5× |
+| `large_index/walk_avi10` (memory) | 52.4 ms (7.6 M pkt/s) | 14.3 ms (28 M pkt/s) | 3.7× |
+| `large_index/walk_opendml` (memory) | 58.4 ms | 15.6 ms | 3.7× |
+| `large_index/open_avi10` (memory) | 7.3 ms | 4.7 ms | 1.6× |
+| `large_index/open_opendml` (memory) | 7.9 ms | 9.1 ms | 0.87× |
+| `large_index/mux_avi10` (memory) | 8.4 ms | 10.2 ms | 0.82× |
+
+The trade-off: what passes through a block is copied once more. For
+a source or sink that is already memory, with packets between a few
+hundred bytes and 8 KiB, that extra pass is the whole cost — the
+round-415 fixture (2 KiB packets, 5.7 MiB) went from 0.20 ms to
+0.33 ms for a mux and from 0.25 ms to 0.48 ms for a walk (22 → 12
+GiB/s), and its OpenDML `open()` from 0.13 ms to 0.21 ms. The same
+fixture through a file drops from thousands of system calls to about
+ninety block transfers. Files are what an AVI usually is, so the
+block path is the only path; a caller that needs bytes on the device
+mid-stream calls `AviMuxer::flush()`.
+
+### Round 494: large frames, measured on real files
+
+Timed with `cargo run --release --example avi_tool -- time <file>`
+(open, full packet walk, 1000 scattered `seek_to` + one packet read) on
+files written by the outside muxer, read from the page cache through
+`std::fs::File`; medians of five runs on a machine shared with other
+builds.
+
+| file | | before | after |
+|---|---|---|---|
+| 1.33 GiB, 2 RIFF, 225 raw frames of 6.2 MB | walk | 254 ms (5.2 GiB/s) | 54.6 ms (24.4 GiB/s) |
+| | 1000 seeks + read | 1059 ms | 248 ms |
+| | peak RSS | 416 MB | 8.6 MB |
+| 2.23 GiB, 3 RIFF, 3.1 MB frames + PCM | walk | 233 ms (9.6 GiB/s) | 94 ms (23.7 GiB/s) |
+| | 1000 seeks + read | 380 ms | 128 ms |
+| | peak RSS | 9.2 MB | 5.9 MB |
+| 246 MiB, 3600 MJPEG frames + MP3 | walk | 55.9 ms (4.4 GiB/s) | 23.2 ms (10.6 GiB/s) |
+| | 1000 seeks + read | 15.4 ms | 7.4 ms |
+
+`open()` is 0.2 – 1.5 ms on all three (index parse; OpenDML files
+scan `movi` for `ix##`). One change: `next_packet` allocates a chunk
+body at its size in one step. The body is known to end inside its
+`movi` segment, and segments are clamped to the file, so the size is
+bounded by the file's whatever the header claims; before, every body
+grew from 64 KiB by doubling — a 6 MB frame was moved seven times, and
+the allocator kept the abandoned steps resident. Header chunks keep the
+grow-as-read path (their size is not yet known to be real). Output
+unchanged.
+
+Remux (demux + mux to a file, `avi_tool remux … opendml`): 2.18 GiB
+in 0.51 s, 246 MiB in 0.08 s, peak RSS under 6 MB.
 
 ## Fuzzing
 
@@ -426,9 +626,12 @@ check; the coverage-guided targets extend it:
   side-band records) and asserts the strict round-trip contract:
   every write succeeds, the output passes `open_avi_strict`'s
   idx1 ↔ `ix##` cross-validation, per-stream payload bytes are
-  byte-identical in order, video keyframe flags survive (idx1
-  `AVIIF_KEYFRAME` + `ix##` delta bit), and `seek_to(0, 0)` lands
-  when stream 0 opens on a keyframe.
+  byte-identical in order (zero-length packets are frame-time
+  slots: not returned, but every returned video packet carries the
+  slot it was written at as `pts`), video keyframe flags survive
+  (idx1 `AVIIF_KEYFRAME` + `ix##` delta bit) and agree with
+  `packet_is_keyframe`, and `seek_to(0, 0)` lands when stream 0
+  opens on a non-empty keyframe.
 - `structured_mutate` — builds a writer-shaped fixture from the
   recipe, then applies fuzz-directed byte flips, truncations, and
   targeted overwrites right after each `idx1` / `indx` / `ix##`
@@ -448,6 +651,27 @@ chunk-nesting rule), and the `avih`-derived
 pinned as `regression_*` corpus seeds. The `mux_roundtrip` identity
 contract held across the entire recipe space — no mux/demux
 asymmetry surfaced.
+
+Round 489: the scheduled run had been red since the zero-length
+chunk rule landed — the `mux_roundtrip` oracle still expected empty
+packets back. With the oracle following the rule (and checking
+timestamps and the keyframe accessor as well) the target found that
+side-band `##pc` / `##tx` chunks were counted as frames by every
+index walk (drifting keyframe table, seeks landing on palette
+chunks, timestamps ahead after a seek). An audit by reading then
+found what 4 KiB fuzz inputs cannot show: a hash-collision
+quadratic `open()` (154 s on a crafted 2 MiB file), a 3 000× memory
+amplification through overlapping side-band index entries, two
+table-scan-per-item validators, side-band counts that doubled on
+every read, and an unchecked width × height product in the raw-DIB
+row unpacker. All are fixed and pinned in
+`tests/fuzz_regressions.rs`; the corpus gained seeds with H.264 /
+H.265 / VP9 / AV1 / MPEG-4 / MJPEG / raw-DIB video streams (it had
+none whose first frame the layout readers would parse) — and the
+raw-DIB seeds paid at once: `demux` found a 431-byte file (`biWidth`
+0, `biHeight` 671 416 320) on which every packet looped over that
+many empty rows for 15 s. ~11 M executions across the three targets
+after the fixes, clean.
 
 Run locally with `cargo fuzz run <target> -- -max_total_time=600`
 (nightly toolchain).

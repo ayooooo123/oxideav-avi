@@ -51,6 +51,11 @@ pub(crate) fn pixel_format_for(
     masks: Option<(u32, u32, u32)>,
 ) -> Option<(PixelFormat, RowRule)> {
     let fmt = match (compression, bit_count) {
+        // One index byte per pixel into the color table that follows
+        // the header ("BI_RGB and biBitCount ≤ 8 → an array of RGBQUAD
+        // palette entries follows", VfW §"Color tables"); the table
+        // travels as the stream's `extradata`.
+        (BI_RGB, 8) => PixelFormat::Pal8,
         (BI_RGB, 16) => PixelFormat::Rgb555Le,
         (BI_RGB, 24) => PixelFormat::Bgr24,
         (BI_RGB, 32) => PixelFormat::Bgrx,
@@ -79,6 +84,7 @@ pub(crate) fn pixel_format_for(
 /// Bytes per pixel of the packed single-plane formats mapped above.
 fn bytes_per_pixel(fmt: PixelFormat) -> Option<usize> {
     Some(match fmt {
+        PixelFormat::Pal8 => 1,
         PixelFormat::Rgb555Le
         | PixelFormat::Rgb565Le
         | PixelFormat::Bgr555Le
@@ -117,6 +123,13 @@ impl RawLayout {
         height: u32,
         top_down: bool,
     ) -> Option<Self> {
+        // A picture with no columns or no rows has no bytes to lay
+        // out. Without this, a header stating width 0 and a height in
+        // the hundreds of millions made every packet of the stream a
+        // loop over that many empty rows.
+        if width == 0 || height == 0 {
+            return None;
+        }
         let row_bytes = bytes_per_pixel(fmt)?.checked_mul(width as usize)?;
         let (stride, bottom_up) = match rule {
             RowRule::Dib => (row_bytes.checked_add(3)? & !3, !top_down),
@@ -142,10 +155,17 @@ impl RawLayout {
         if self.is_identity() || self.rows == 0 {
             return wire;
         }
-        let need = self.stride * (self.rows - 1) + self.row_bytes;
-        if wire.len() < need {
+        // The dimensions are the file's claim: a width × height product
+        // past the address space cannot be a frame that was read, and
+        // must not wrap into a small `need`.
+        let need = self
+            .stride
+            .checked_mul(self.rows - 1)
+            .and_then(|n| n.checked_add(self.row_bytes));
+        if need.is_none_or(|n| wire.len() < n) {
             return wire;
         }
+        // `row_bytes * rows <= need + stride`, bounded by the bytes held.
         let mut out = Vec::with_capacity(self.row_bytes * self.rows);
         for r in 0..self.rows {
             let src = if self.bottom_up { self.rows - 1 - r } else { r };
@@ -158,10 +178,11 @@ impl RawLayout {
     /// `rawvideo` packet → on-wire frame (inverse of [`Self::unpack`]),
     /// padding each row to the stride with zero bytes.
     pub(crate) fn pack(&self, packet: &[u8]) -> Option<Vec<u8>> {
-        if self.is_identity() || packet.len() != self.row_bytes * self.rows {
+        if self.is_identity() || Some(packet.len()) != self.row_bytes.checked_mul(self.rows) {
             return None;
         }
-        let mut out = vec![0u8; self.stride * self.rows];
+        // `stride <= row_bytes + 3` and the packet holds `rows` rows.
+        let mut out = vec![0u8; self.stride.checked_mul(self.rows)?];
         for r in 0..self.rows {
             let dst = if self.bottom_up { self.rows - 1 - r } else { r };
             out[dst * self.stride..dst * self.stride + self.row_bytes]
@@ -245,7 +266,14 @@ mod tests {
             pixel_format_for(BI_RGB, 16, None),
             Some((PixelFormat::Rgb555Le, RowRule::Dib))
         );
-        assert_eq!(pixel_format_for(BI_RGB, 8, None), None);
+        assert_eq!(
+            pixel_format_for(BI_RGB, 8, None),
+            Some((PixelFormat::Pal8, RowRule::Dib))
+        );
+        // 1- and 4-bit indexed rows pack several pixels to a byte; no
+        // `rawvideo` layout for those.
+        assert_eq!(pixel_format_for(BI_RGB, 4, None), None);
+        assert_eq!(pixel_format_for(BI_RGB, 1, None), None);
         assert_eq!(pixel_format_for(*b"MJPG", 24, None), None);
     }
 
@@ -316,6 +344,43 @@ mod tests {
         let wire: Vec<u8> = (0..24).collect();
         assert_eq!(l.unpack(wire.clone()), wire);
         assert_eq!(l.pack(&wire), None);
+    }
+
+    #[test]
+    fn dimensions_past_the_address_space_pass_through() {
+        // 32-bit rows of 2^32 - 1 pixels, 2^32 - 1 of them, bottom-up:
+        // stride × rows wraps a 64-bit usize. The frame cannot be that
+        // large, so it is handed on untouched (and nothing panics).
+        let l = RawLayout::new(PixelFormat::Bgrx, RowRule::Dib, u32::MAX, u32::MAX, false);
+        if let Some(l) = l {
+            let wire = vec![5u8; 64];
+            assert_eq!(l.unpack(wire.clone()), wire);
+            assert_eq!(l.pack(&wire), None);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn wrapped_row_products_are_not_matches() {
+        // stride × rows = 2^64 + 2^33 wraps to 2^33.
+        let l = RawLayout {
+            row_bytes: 1 << 33,
+            stride: 1 << 33,
+            rows: (1 << 31) + 1,
+            bottom_up: true,
+        };
+        assert_eq!(l.pack(&vec![0u8; 1 << 12]), None);
+        assert_eq!(l.unpack(vec![1u8; 1 << 12]), vec![1u8; 1 << 12]);
+    }
+
+    #[test]
+    fn a_picture_without_columns_or_rows_has_no_layout() {
+        for (w, h) in [(0, 671_416_320), (40, 0), (0, 0)] {
+            assert_eq!(
+                RawLayout::new(PixelFormat::Bgr24, RowRule::Dib, w, h, false),
+                None
+            );
+        }
     }
 
     #[test]
